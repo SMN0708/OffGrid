@@ -1896,6 +1896,2164 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       },
     },
   },
+
+  "db-504": {
+    id: "db-504",
+    code: "INC-DB-504",
+    title: "Checkout Cart Freeze",
+    companyContext: "ShopKart Retail — Orders database & cart checkout",
+    difficulty: "P0 Catastrophic",
+    estimatedMinutes: 6,
+    totalSteps: 5,
+    stack: ["PostgreSQL", "Node.js Cart API", "Feature Flags", "PgBouncer"],
+    concepts: [
+      {
+        term: "DB CPU",
+        analogy:
+          "How hard the database processor is working. At 99%, every new checkout waits in a huge traffic jam.",
+      },
+      {
+        term: "Sequential Scan",
+        analogy:
+          "Reading every single page of a 5-million-page book to find one name instead of using the index at the back.",
+      },
+      {
+        term: "Table Lock",
+        analogy:
+          "Putting a 'Closed for Cleaning' sign on the orders table so no new purchases can be saved until it finishes.",
+      },
+    ],
+    startNodeId: "db-stage-1",
+    nodes: {
+      "db-stage-1": {
+        id: "db-stage-1",
+        stageIndex: 1,
+        title: "Triage DB CPU & Active Queries",
+        subtitle:
+          "6:40 PM · An 'Order History Filter' feature launched 10 minutes ago. Checkout carts are frozen and DB CPU hit 99%.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "DB CPU",
+            analogy:
+              "How busy the database computer is. When CPU hits 99%, even quick cart checkouts stall.",
+          },
+          {
+            term: "Active Queries (pg_stat_activity)",
+            analogy:
+              "A live list of every question currently running inside Postgres, plus how many seconds each one has been stuck.",
+          },
+          {
+            term: "Table Lock",
+            analogy:
+              "When slow queries or heavy operations block new `INSERT` purchases from saving to the `orders` table.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Shoppers click 'Place Order' and the spinning wheel freezes—DB CPU is at 99% right after an 'Order History Filter' launch.",
+          stakes:
+            "Rebooting the database knocks every active shopper offline, and the slow filter queries will immediately spike CPU to 99% again.",
+          firstStep:
+            "Run `pg_stat_activity` in the terminal to see which queries are burning CPU and blocking new checkouts.",
+        },
+        briefing: {
+          en: "Step 1: Triage DB CPU and active queries. Right after shipping the Order History Filter, database CPU spiked to 99 percent and checkouts froze. Run pg_stat_activity in the terminal to see which queries are running and what is blocking new orders.",
+          hi: "चरण 1: डेटाबेस CPU और सक्रिय क्वेरी की जांच। ऑर्डर हिस्ट्री फ़िल्टर लॉन्च के बाद DB CPU 99% हो गया है। `pg_stat_activity` चलाकर देखें कि कौन सी क्वेरी चेकआउट को रोक रही है।",
+          kn: "ಹಂತ 1: DB CPU ಮತ್ತು ಸಕ್ರಿಯ ಕ್ವೆರಿಗಳ ಪರಿಶೀಲನೆ. ಆರ್ಡರ್ ಹಿಸ್ಟರಿ ಫಿಲ್ಟರ್ ಬಿಡುಗಡೆಯಾದ ನಂತರ DB CPU 99% ತಲುಪಿದೆ. `pg_stat_activity` ರನ್ ಮಾಡಿ ಯಾವ ಕ್ವೆರಿ ಚೆಕ್‌ಔಟ್ ತಡೆಯುತ್ತಿದೆ ಎಂದು ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `pg_stat_activity` to see dozens of slow `SELECT ... FROM orders` queries running for 14+ seconds and blocking `INSERT INTO orders`.",
+        metrics: {
+          errorRate: 44.0,
+          p99LatencyMs: 8900,
+          uptimeScore: 56.0,
+          revenueAtRiskUsd: 16500,
+          activeConnections: 495,
+        },
+        logs: [
+          {
+            id: "db1-1",
+            timestamp: "18:40:02.110",
+            service: "cart-checkout-api",
+            level: "CRITICAL",
+            message:
+              "pg.QueryTimeout: canceling statement due to statement timeout (15000ms) on INSERT INTO orders",
+            plain:
+              "New customer purchases timed out after waiting 15 seconds to save into the orders table.",
+            highlight: true,
+          },
+          {
+            id: "db1-2",
+            timestamp: "18:40:03.400",
+            service: "pg-primary-01",
+            level: "ERROR",
+            message:
+              "cpu_utilization=99.2% active_queries=48 slow_queries=37 table=orders",
+            plain:
+              "The main Postgres database is maxed out at 99.2% CPU because 37 slow queries are hammering the orders table.",
+            highlight: true,
+          },
+          {
+            id: "db1-3",
+            timestamp: "18:40:04.050",
+            service: "deploy-bot",
+            level: "INFO",
+            message:
+              "feature_flag enabled: order_history_filter=true (10 mins ago)",
+            plain:
+              "A new 'Order History Filter' feature was turned on 10 minutes ago, right before the freeze began.",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "pg_stat_activity",
+            aliases: ["pg_stat_activity --summary", "psql"],
+            description: "List all active SQL queries in Postgres and how long each has been running.",
+            output: [
+              "pid   | duration | state  | query",
+              "41022 | 14.8s    | active | SELECT * FROM orders WHERE customer_id=$1 AND status=$2 ORDER BY created_at DESC",
+              "41029 | 14.5s    | active | SELECT * FROM orders WHERE customer_id=$1 AND status=$2 ORDER BY created_at DESC",
+              "41044 | 13.9s    | active | SELECT * FROM orders WHERE customer_id=$1 AND status=$2 ORDER BY created_at DESC",
+              "41081 | 11.2s    | locked | INSERT INTO orders (id, customer_id, total) VALUES (...) -- waiting on I/O & lock",
+              "NOTE: 37 concurrent Order History Filter SELECT queries are saturating CPU and stalling checkouts.",
+            ],
+            unlocksClue: {
+              id: "clue-db-queries",
+              label: "37 Slow Filter Queries Saturating Postgres",
+              detail:
+                "New `SELECT * FROM orders WHERE customer_id=$1 AND status=$2` queries run for 14+ seconds each.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "db1-inspect-plan",
+            label: "Inspect why that `SELECT` query takes 14 seconds using `EXPLAIN ANALYZE`",
+            commandEquivalent: "echo 'moving to inspect execution plan for orders filter query'",
+            impactSummary:
+              "Moves to Step 2 to check whether Postgres is scanning the entire `orders` table instead of using an index.",
+            riskLevel: "low",
+            nextNodeId: "db-stage-2",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["triage-first", "isolated-slow-query"],
+            isOptimal: true,
+            outcomeNote:
+              "Identified the 14-second Order History Filter `SELECT` query in `pg_stat_activity`.",
+          },
+          {
+            id: "db1-restart-pg",
+            label: "Reboot the Postgres primary server to clear CPU",
+            commandEquivalent: "rds-ctl reboot --instance=pg-primary-01",
+            impactSummary:
+              "Takes checkout 100% offline for 90 seconds, and the same slow query immediately pegs CPU back to 99%.",
+            riskLevel: "high",
+            nextNodeId: "db-terminal-degraded",
+            metricDelta: { errorRate: 40, p99LatencyMs: 3000, uptimeScore: -40, revenueAtRiskUsd: 20000 },
+            scoreDelta: { diagnostics: 2, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["blind-db-reboot"],
+            isOptimal: false,
+            outcomeNote:
+              "Rebooting Postgres dropped all active carts and CPU climbed right back to 99% within seconds.",
+          },
+        ],
+      },
+
+      "db-stage-2": {
+        id: "db-stage-2",
+        stageIndex: 2,
+        title: "Inspect Slow Query Execution Plan",
+        subtitle:
+          "6:42 PM · Why is a simple `SELECT` on `orders` taking 14.8 seconds?",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Sequential Scan",
+            analogy:
+              "Reading every single row in a 4.8-million-row table from top to bottom—super slow when only a few rows match.",
+          },
+          {
+            term: "EXPLAIN ANALYZE",
+            analogy:
+              "Asking Postgres to show its step-by-step recipe and stopwatch timings for running a SQL query.",
+          },
+          {
+            term: "Query Planner",
+            analogy:
+              "The brain inside Postgres that picks the fastest route to find rows—if no index exists, it is forced to scan everything.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "The new Order History Filter query is taking 14+ seconds per request.",
+          stakes:
+            "Proving whether Postgres is doing a full Sequential Scan tells us both how to stop the bleeding and what index is missing.",
+          firstStep:
+            "Run `EXPLAIN ANALYZE` in the terminal to inspect the execution plan on the `orders` table.",
+        },
+        briefing: {
+          en: "Step 2: Inspect the slow query execution plan. Run EXPLAIN ANALYZE in the terminal to see how Postgres is searching the orders table and why each query takes over 14 seconds.",
+          hi: "चरण 2: क्वेरी प्लान की जांच। `EXPLAIN ANALYZE` चलाकर देखें कि Postgres `orders` टेबल को कैसे खोज रहा है और इतना समय क्यों लग रहा है।",
+          kn: "ಹಂತ 2: ಕ್ವೆರಿ ಪ್ಲಾನ್ ಪರಿಶೀಲನೆ. `EXPLAIN ANALYZE` ರನ್ ಮಾಡಿ Postgres `orders` ಟೇಬಲ್ ಅನ್ನು ಹೇಗೆ ಹುಡುಕುತ್ತಿದೆ ಎಂದು ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `EXPLAIN ANALYZE`—look for `Seq Scan on orders` scanning 4,820,000 rows!",
+        metrics: {
+          errorRate: 44.0,
+          p99LatencyMs: 8900,
+          uptimeScore: 56.0,
+          revenueAtRiskUsd: 16500,
+          activeConnections: 495,
+        },
+        logs: [
+          {
+            id: "db2-1",
+            timestamp: "18:42:01.080",
+            service: "pg-primary-01",
+            level: "WARN",
+            message:
+              "auto_explain: duration=14812ms plan='Seq Scan on orders (rows removed by filter: 4819988)'",
+            plain:
+              "Postgres scanned 4.8 million rows and threw almost all of them away just to return 12 matching orders.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "EXPLAIN ANALYZE",
+            aliases: ["explain analyze", "explain", "explain analyze select"],
+            description: "Run Postgres's query planner on the filter query to see how it searches `orders`.",
+            output: [
+              "Sort  (cost=421050.12..421050.15 rows=12 width=128) (actual time=14210.4ms)",
+              "  Sort Key: created_at DESC",
+              "  ->  Parallel Seq Scan on orders  (actual time=14209.8ms rows=12)",
+              "        Filter: ((customer_id = 8841) AND (status = 'PAID'))",
+              "        Rows Removed by Filter: 4,819,988",
+              "DIAGNOSIS: Missing index on (customer_id, status, created_at). Every request scans 4.8M rows!",
+            ],
+            unlocksClue: {
+              id: "clue-db-seqscan",
+              label: "Full Sequential Scan on 4.8M Rows",
+              detail:
+                "`EXPLAIN ANALYZE` shows a Parallel Seq Scan removing 4.8M rows because no composite index exists.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "db2-stop-queries",
+            label: "Move to clear the stuck queries & disable the filter flag right away",
+            commandEquivalent: "echo 'preparing to terminate stuck PIDs and disable flag'",
+            impactSummary:
+              "Moves to Step 3 so checkout recovers immediately before building the new index.",
+            riskLevel: "low",
+            nextNodeId: "db-stage-3",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["explain-analyze-verified", "seq-scan-found"],
+            isOptimal: true,
+            outcomeNote:
+              "Confirmed a 4.8M-row Sequential Scan in `EXPLAIN ANALYZE`—ready to stop the query flood.",
+          },
+          {
+            id: "db2-vacuum",
+            label: "Run `VACUUM FULL orders` right now to clean up the table",
+            commandEquivalent: "psql -c 'VACUUM FULL orders;'",
+            impactSummary:
+              "`VACUUM FULL` grabs an exclusive lock on the entire `orders` table and blocks every checkout!",
+            riskLevel: "high",
+            nextNodeId: "db-terminal-catastrophic",
+            metricDelta: { errorRate: 55, uptimeScore: -55, revenueAtRiskUsd: 40000 },
+            scoreDelta: { diagnostics: 2, mitigation: -15, composure: 0, communication: 2 },
+            tags: ["exclusive-table-lock", "destructive-command"],
+            isOptimal: false,
+            outcomeNote:
+              "`VACUUM FULL` locked the entire `orders` table during peak traffic and halted 100% of checkouts.",
+          },
+        ],
+      },
+
+      "db-stage-3": {
+        id: "db-stage-3",
+        stageIndex: 3,
+        title: "Terminate Blocking Query & Roll Back Flag",
+        subtitle:
+          "6:44 PM · Stop the active 14-second queries and turn off the `order_history_filter` feature flag so checkouts work again.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Blocking Query (PID)",
+            analogy:
+              "Each running SQL query has a process ID (`PID`). Canceling stuck PIDs frees up CPU and connection slots right away.",
+          },
+          {
+            term: "Feature Flag Rollback",
+            analogy:
+              "Flipping a switch to turn off the new filter immediately without waiting for a full code redeploy.",
+          },
+          {
+            term: "Graceful Termination",
+            analogy:
+              "Using `pg_terminate_backend` to cleanly stop only the runaway filter queries while leaving healthy checkouts untouched.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "37 runaway filter queries are still hogging Postgres CPU, and new traffic keeps sending more.",
+          stakes:
+            "If you build an index before stopping the query flood, Postgres won't even have spare CPU to build it cleanly.",
+          firstStep:
+            "Check `pg_blocking_pids` or `curl -s http://flags.internal/v1/order_history_filter`, then terminate the slow queries and roll back the flag.",
+        },
+        briefing: {
+          en: "Step 3: Terminate blocking queries and roll back the filter flag. Inspect the flag status in the terminal, then cancel the stuck queries and turn off order_history_filter so checkouts recover immediately.",
+          hi: "चरण 3: ब्लॉकिंग क्वेरी रोकें और फ़िल्टर फ्लैग बंद करें। अटी हुई क्वेरी बंद करें और `order_history_filter` को ऑफ़ करें ताकि चेकआउट तुरंत शुरू हो।",
+          kn: "ಹಂತ 3: ತಡೆಯುತ್ತಿರುವ ಕ್ವೆರಿ ನಿಲ್ಲಿಸಿ ಮತ್ತು ಫಿಲ್ಟರ್ ಫ್ಲಾಗ್ ಆಫ್ ಮಾಡಿ. `order_history_filter` ಅನ್ನು ಆಫ್ ಮಾಡಿ ಚೆಕ್‌ಔಟ್ ತಕ್ಷಣ ಸರಿಪಡಿಸಿ.",
+        },
+        guidedHint:
+          "Run `curl -s http://flags.internal/v1/order_history_filter`, then select the option to roll back the flag and terminate slow queries.",
+        metrics: {
+          errorRate: 44.0,
+          p99LatencyMs: 8900,
+          uptimeScore: 56.0,
+          revenueAtRiskUsd: 16500,
+          activeConnections: 495,
+        },
+        logs: [
+          {
+            id: "db3-1",
+            timestamp: "18:44:02.300",
+            service: "pg-primary-01",
+            level: "CRITICAL",
+            message:
+              "waiting_checkouts=142 blocked behind CPU starvation from filter PIDs 41022..41080",
+            plain:
+              "142 shoppers trying to pay are stuck waiting behind the slow filter queries.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -s http://flags.internal/v1/order_history_filter",
+            aliases: ["flags status", "curl flags"],
+            description: "Check the status of the newly shipped `order_history_filter` feature flag.",
+            output: [
+              '{"flag":"order_history_filter","enabled":true,"rollout_pct":100,"updated":"10m ago"}',
+              "NOTE: Turning off this flag stops all new Sequential Scan queries in <2 seconds.",
+            ],
+            unlocksClue: {
+              id: "clue-db-flag",
+              label: "Filter Flag at 100% Rollout",
+              detail:
+                "`order_history_filter` is live at 100%—disabling it + terminating active PIDs clears DB CPU immediately.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "db3-terminate-and-flag-off",
+            label: "Turn off `order_history_filter` flag & terminate slow filter PIDs",
+            commandEquivalent:
+              "flags set order_history_filter=off && psql -c \"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%status=$2%'\"",
+            impactSummary:
+              "Stops incoming slow queries in 2 seconds and frees Postgres CPU for normal checkouts.",
+            riskLevel: "low",
+            nextNodeId: "db-stage-4",
+            metricDelta: {
+              errorRate: -41.5,
+              p99LatencyMs: -8400,
+              uptimeScore: 41.5,
+              revenueAtRiskUsd: -15800,
+              activeConnections: -340,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 20, communication: 18 },
+            tags: ["safe-flag-rollback", "pid-terminated"],
+            isOptimal: true,
+            outcomeNote:
+              "Flag disabled and stuck filter PIDs terminated—DB CPU dropped from 99% to 21% and checkouts resumed!",
+          },
+          {
+            id: "db3-leave-on-scale",
+            label: "Keep the filter flag ON and add more checkout API pods",
+            commandEquivalent: "kubectl scale deployment/cart-checkout-api --replicas=24",
+            impactSummary:
+              "More API pods send even more slow queries to the same jammed database.",
+            riskLevel: "high",
+            nextNodeId: "db-terminal-degraded",
+            metricDelta: { errorRate: 20, revenueAtRiskUsd: 14000 },
+            scoreDelta: { diagnostics: 4, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["amplified-db-load"],
+            isOptimal: false,
+            outcomeNote:
+              "Scaling API pods sent even more unindexed queries into Postgres, keeping checkout frozen.",
+          },
+        ],
+      },
+
+      "db-stage-4": {
+        id: "db-stage-4",
+        stageIndex: 4,
+        title: "Create Composite Index Safely",
+        subtitle:
+          "6:46 PM · Checkouts are healthy again! Now add the missing index so the filter can run fast without locking writes.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Composite Index",
+            analogy:
+              "A sorted lookup table covering multiple columns together (`customer_id, status, created_at`) so Postgres finds matching orders in milliseconds.",
+          },
+          {
+            term: "CREATE INDEX CONCURRENTLY",
+            analogy:
+              "Building the book's index in the background while shoppers keep checking out—takes slightly longer, zero table lock.",
+          },
+          {
+            term: "Write Lock",
+            analogy:
+              "Standard `CREATE INDEX` (without `CONCURRENTLY`) blocks all new purchases until the whole 4.8M-row index finishes building!",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Checkouts are flowing again, but the Order History Filter is still turned off because `orders` has no matching index.",
+          stakes:
+            "Running a plain `CREATE INDEX` locks the `orders` table for minutes and breaks checkout all over again.",
+          firstStep:
+            "Run `psql -c \"\\d orders\"` to inspect existing indexes, then build the composite index using `CONCURRENTLY`.",
+        },
+        briefing: {
+          en: "Step 4: Create the composite index safely. Check existing indexes on orders, then run CREATE INDEX CONCURRENTLY so Postgres builds the index without locking out live shoppers.",
+          hi: "चरण 4: सुरक्षित रूप से इंडेक्स बनाएं। `CREATE INDEX CONCURRENTLY` का उपयोग करें ताकि इंडेक्स बनते समय नए ऑर्डर ब्लॉक न हों।",
+          kn: "ಹಂತ 4: ಸುರಕ್ಷಿತವಾಗಿ ಇಂಡೆಕ್ಸ್ ರಚಿಸಿ. ಲೈವ್ ಖರೀದಿಗಳಿಗೆ ತೊಂದರೆಯಾಗದಂತೆ `CREATE INDEX CONCURRENTLY` ಬಳಸಿ.",
+        },
+        guidedHint:
+          "Pick `CREATE INDEX CONCURRENTLY`—never run standard `CREATE INDEX` on a busy production table!",
+        metrics: {
+          errorRate: 2.5,
+          p99LatencyMs: 500,
+          uptimeScore: 97.5,
+          revenueAtRiskUsd: 700,
+          activeConnections: 155,
+        },
+        logs: [
+          {
+            id: "db4-1",
+            timestamp: "18:46:01.400",
+            service: "pg-primary-01",
+            level: "INFO",
+            message:
+              "cpu_utilization=21.4% active_queries=14 — checkout writes flowing normally",
+            plain:
+              "Database CPU is back down to 21% and customer checkouts are going through normally.",
+          },
+        ],
+        availableCommands: [
+          {
+            command: 'psql -c "\\d orders"',
+            aliases: ["psql orders", "\\d orders"],
+            description: "Inspect the columns and existing indexes on the `orders` table.",
+            output: [
+              "Table 'public.orders' (4,820,000 rows)",
+              "Indexes:",
+              '    "orders_pkey" PRIMARY KEY, btree (id)',
+              "MISSING: No composite index on (customer_id, status, created_at DESC).",
+            ],
+            unlocksClue: {
+              id: "clue-db-missing-idx",
+              label: "Only Primary Key Index Exists on orders",
+              detail:
+                "Creating a composite index concurrently on `(customer_id, status, created_at DESC)` fixes the slow query.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "db4-concurrent-index",
+            label: "Run `CREATE INDEX CONCURRENTLY` on `(customer_id, status, created_at DESC)`",
+            commandEquivalent:
+              "psql -c 'CREATE INDEX CONCURRENTLY idx_orders_cust_status ON orders (customer_id, status, created_at DESC);'",
+            impactSummary:
+              "Builds the fast composite index in the background with zero write locks on live checkouts.",
+            riskLevel: "low",
+            nextNodeId: "db-stage-5",
+            metricDelta: {
+              errorRate: -2.1,
+              p99LatencyMs: -320,
+              uptimeScore: 2.1,
+              revenueAtRiskUsd: -700,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 22, composure: 20, communication: 18 },
+            tags: ["concurrent-index", "zero-lock-migration"],
+            isOptimal: true,
+            outcomeNote:
+              "`CREATE INDEX CONCURRENTLY` completed with zero checkout locks; filter query dropped from 14.8s to 4ms!",
+          },
+          {
+            id: "db4-blocking-index",
+            label: "Run standard `CREATE INDEX` (without `CONCURRENTLY`) to build it faster",
+            commandEquivalent:
+              "psql -c 'CREATE INDEX idx_orders_cust_status ON orders (customer_id, status);'",
+            impactSummary:
+              "Acquires a ShareLock on `orders`, blocking every shopper's purchase for 3 minutes!",
+            riskLevel: "high",
+            nextNodeId: "db-terminal-degraded",
+            metricDelta: { errorRate: 45, p99LatencyMs: 6500, uptimeScore: -45, revenueAtRiskUsd: 24000 },
+            scoreDelta: { diagnostics: 6, mitigation: 2, composure: 4, communication: 6 },
+            tags: ["blocking-index-lock"],
+            isOptimal: false,
+            outcomeNote:
+              "Standard `CREATE INDEX` locked all writes on `orders` for 185 seconds during peak checkout.",
+          },
+        ],
+      },
+
+      "db-stage-5": {
+        id: "db-stage-5",
+        stageIndex: 5,
+        title: "Verify Checkout Latency & Submit RCA",
+        subtitle:
+          "6:49 PM · Composite index is live! Confirm checkout latency is healthy and lock in a migration guardrail.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Index Scan",
+            analogy:
+              "Instead of scanning 4.8 million rows, Postgres jumps straight to the 12 matching rows in 4ms.",
+          },
+          {
+            term: "Post-Mortem RCA",
+            analogy:
+              "Documenting the missing index and adding a rule that every new SQL query must pass an `EXPLAIN` check before launch.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "The composite index is built and checkout latency is back below 200ms.",
+          stakes:
+            "Verify the live checkout health endpoint and add a CI SQL-index check so unindexed queries can't ship again.",
+          firstStep:
+            "Run `curl -s http://checkout-api:8080/health/cart`, then re-enable the flag safely and submit the RCA.",
+        },
+        briefing: {
+          en: "Step 5: Verify checkout latency and submit your RCA. Run curl -s http://checkout-api:8080/health/cart to confirm checkout latency and index scans look great, then enable the filter and submit the post-mortem summary.",
+          hi: "चरण 5: लेटेंसी जांच और RCA। `curl -s http://checkout-api:8080/health/cart` चलाकर पुष्टि करें और पोस्ट-मॉर्टम सबमिट करें।",
+          kn: "ಹಂತ 5: ಚೆಕ್‌ಔಟ್ ವೇಗ ಪರಿಶೀಲನೆ ಮತ್ತು RCA. `curl -s http://checkout-api:8080/health/cart` ರನ್ ಮಾಡಿ RCA ಸಲ್ಲಿಸಿ.",
+        },
+        guidedHint:
+          "Run `curl -s http://checkout-api:8080/health/cart`, then submit the RCA with a CI index-check guardrail.",
+        metrics: {
+          errorRate: 0.4,
+          p99LatencyMs: 180,
+          uptimeScore: 99.6,
+          revenueAtRiskUsd: 0,
+          activeConnections: 130,
+        },
+        logs: [
+          {
+            id: "db5-1",
+            timestamp: "18:49:02.010",
+            service: "pg-primary-01",
+            level: "INFO",
+            message:
+              "index_ready idx_orders_cust_status: filter_query_p95=4ms (Index Scan); cpu=19%",
+            plain:
+              "The new index works: the filter query now finishes in 4ms instead of 14.8 seconds.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -s http://checkout-api:8080/health/cart",
+            aliases: ["curl cart", "curl health"],
+            description: "Verify checkout cart endpoint latency and database query speed.",
+            output: [
+              '{"status":"ok","checkout_p99_ms":172,"filter_query_ms":4,"db_cpu_pct":19}',
+              "HTTP/1.1 200 OK — Cart checkout verified fast and lock-free.",
+            ],
+            unlocksClue: {
+              id: "clue-db-verified",
+              label: "Checkout Latency Verified (172ms p99)",
+              detail:
+                "Filter query now uses Index Scan in 4ms and checkout p99 is 172ms.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "db5-enable-rca",
+            label: "Re-enable filter flag, add CI `EXPLAIN` check & submit RCA",
+            commandEquivalent:
+              "flags set order_history_filter=on && ci policy add require-explain && statuspage resolve --rca",
+            impactSummary:
+              "Ships the feature safely with the new index and stops unindexed queries from reaching prod.",
+            riskLevel: "low",
+            nextNodeId: "db-terminal-resolved",
+            metricDelta: { errorRate: -0.3, uptimeScore: 0.35 },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 18, communication: 24 },
+            tags: ["index-verified", "ci-migration-guardrail", "blameless-rca"],
+            isOptimal: true,
+            outcomeNote:
+              "Order History Filter re-enabled at 4ms query speed and CI `EXPLAIN` guardrail added.",
+          },
+          {
+            id: "db5-skip-rca",
+            label: "Close the ticket without adding a CI `EXPLAIN` guardrail",
+            commandEquivalent: "statuspage resolve --skip-guardrail",
+            impactSummary:
+              "Closes faster, but the next feature launch could trigger another 99% CPU Sequential Scan.",
+            riskLevel: "medium",
+            nextNodeId: "db-terminal-degraded",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 10, mitigation: 10, composure: 12, communication: 8 },
+            tags: ["skipped-guardrail"],
+            isOptimal: false,
+            outcomeNote:
+              "Checkout recovered, though skipping the CI `EXPLAIN` check leaves the same bug possible later.",
+          },
+        ],
+      },
+
+      "db-terminal-resolved": {
+        id: "db-terminal-resolved",
+        stageIndex: 5,
+        title: "Fixed — checkout is fast again",
+        subtitle: "DB CPU at 19%, checkout p99 at 172ms, and zero table locks.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Nice work! You spotted the slow query in pg_stat_activity, proved the Sequential Scan with EXPLAIN ANALYZE, safely turned off the feature flag, built a composite index with CONCURRENTLY, and verified checkout health.",
+          hi: "बढ़िया काम! आपने `pg_stat_activity` और `EXPLAIN ANALYZE` से कारण पकड़ा और `CONCURRENTLY` इंडेक्स के साथ बिना किसी डाउनटाइम के समाधान किया।",
+          kn: "ಉತ್ತಮ ಕೆಲಸ! ನೀವು `EXPLAIN ANALYZE` ಮೂಲಕ ಕಾರಣ ಕಂಡುಹಿಡಿದು `CONCURRENTLY` ಇಂಡೆಕ್ಸ್‌ನೊಂದಿಗೆ ಸಮಸ್ಯೆಯನ್ನು ಸುರಕ್ಷಿತವಾಗಿ ಬಗೆಹರಿಸಿದ್ದೀರಿ.",
+        },
+        guidedHint: "Open your scorecard to read the review and copy your lab report.",
+        metrics: {
+          errorRate: 0.1,
+          p99LatencyMs: 172,
+          uptimeScore: 99.95,
+          revenueAtRiskUsd: 0,
+          activeConnections: 130,
+        },
+        logs: [
+          {
+            id: "db-end-ok",
+            timestamp: "18:50:00.000",
+            service: "incident-commander",
+            level: "INFO",
+            message:
+              "INC-DB-504 RESOLVED — Composite index active (4ms Index Scan), checkout p99=172ms.",
+            plain:
+              "The incident is closed: checkout is fast and the missing database index is in place.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "RESOLVED",
+          headline: "Checkout restored with zero lock downtime",
+          summary:
+            "You isolated the unindexed 4.8M-row Sequential Scan, disabled the flag, and built a composite index using `CREATE INDEX CONCURRENTLY`.",
+          postmortemKeyTakeaway:
+            "Always run `EXPLAIN ANALYZE` on new queries against large tables and build production indexes with `CONCURRENTLY`.",
+        },
+      },
+
+      "db-terminal-degraded": {
+        id: "db-terminal-degraded",
+        stageIndex: 5,
+        title: "Fixed, with avoidable checkout downtime",
+        subtitle: "A blocking lock, reboot, or skipped guardrail extended customer impact.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Checkout recovered after intervention, though a table lock, database reboot, or skipped guardrail caused avoidable downtime. Review your scorecard to see the lock-free path.",
+          hi: "चेकआउट वापस चालू है, लेकिन लॉक या रीबूट के कारण अतिरिक्त डाउनटाइम हुआ। स्कोरकार्ड में सुधार देखें।",
+          kn: "ಚೆಕ್‌ಔಟ್ ಮರಳಿದೆ, ಆದರೆ ಟೇಬಲ್ ಲಾಕ್ ಅಥವಾ ರೀಬೂಟ್‌ನಿಂದ ಹೆಚ್ಚುವರಿ ತೊಂದರೆಯಾಯಿತು.",
+        },
+        guidedHint: "Open your scorecard to review the `CONCURRENTLY` and `EXPLAIN` steps.",
+        metrics: {
+          errorRate: 3.5,
+          p99LatencyMs: 820,
+          uptimeScore: 91.0,
+          revenueAtRiskUsd: 2100,
+          activeConnections: 240,
+        },
+        logs: [
+          {
+            id: "db-end-deg",
+            timestamp: "18:51:00.000",
+            service: "incident-commander",
+            level: "WARN",
+            message:
+              "INC-DB-504 CONTAINED (DEGRADED) — avoidable DB lock or reboot impacted SLA.",
+            plain:
+              "Fixed, but an avoidable database lock or reboot interrupted shoppers.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "DEGRADED",
+          headline: "Restored, after avoidable table lock or downtime",
+          summary:
+            "Rebooting Postgres, scaling API pods, or omitting `CONCURRENTLY` during index creation prolonged checkout errors.",
+          postmortemKeyTakeaway:
+            "Stop unindexed queries with feature flags first, then always add indexes with `CREATE INDEX CONCURRENTLY`.",
+        },
+      },
+
+      "db-terminal-catastrophic": {
+        id: "db-terminal-catastrophic",
+        stageIndex: 5,
+        title: "Checkout halted by exclusive table lock",
+        subtitle: "`VACUUM FULL` locked the entire `orders` table during live traffic.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Exclusive lock alert! Running VACUUM FULL on the live orders table halted 100 percent of checkouts. Open the replay to see why EXPLAIN ANALYZE and flag rollback are safer.",
+          hi: "लाइव `orders` टेबल पर `VACUUM FULL` चलाने से सभी चेकआउट रुक गए। सुरक्षित तरीका देखने के लिए स्कोरकार्ड खोलें।",
+          kn: "ಲೈವ್ `orders` ಟೇಬಲ್ ಮೇಲೆ `VACUUM FULL` ರನ್ ಮಾಡಿದ್ದರಿಂದ ಎಲ್ಲಾ ಚೆಕ್‌ಔಟ್ ನಿಂತಿವೆ.",
+        },
+        guidedHint: "Open the replay to learn why exclusive locks must be avoided in production.",
+        metrics: {
+          errorRate: 100,
+          p99LatencyMs: 12000,
+          uptimeScore: 0,
+          revenueAtRiskUsd: 55000,
+          activeConnections: 500,
+        },
+        logs: [
+          {
+            id: "db-end-cat",
+            timestamp: "18:45:00.000",
+            service: "pg-primary-01",
+            level: "CRITICAL",
+            message:
+              "ACCESS EXCLUSIVE LOCK on orders held by VACUUM FULL — 100% checkouts blocked",
+            plain:
+              "The `orders` table was completely locked so no customer could place an order.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "CATASTROPHIC",
+          headline: "All checkouts blocked by exclusive lock",
+          summary:
+            "Running `VACUUM FULL` during peak traffic froze every insert and select on `orders`.",
+          postmortemKeyTakeaway:
+            "Never run `VACUUM FULL` or blocking DDL on hot production tables—disable the query source first.",
+        },
+      },
+    },
+  },
+
+  "k8s-503": {
+    id: "k8s-503",
+    code: "INC-K8S-503",
+    title: "Profile Photo Uploader CrashLoopBackOff",
+    companyContext: "SnapGram Social — Media upload service",
+    difficulty: "P1 Critical",
+    estimatedMinutes: 5,
+    totalSteps: 5,
+    stack: ["Kubernetes", "Node.js Media API", "S3 Object Store", "Image Stream"],
+    concepts: [
+      {
+        term: "CrashLoopBackOff",
+        analogy:
+          "A container that keeps crashing and restarting over and over, waiting longer between each retry.",
+      },
+      {
+        term: "OOMKilled (Exit 137)",
+        analogy:
+          "The server ran out of RAM, so Kubernetes forced it to quit immediately (Exit Code 137) to protect the rest of the machine.",
+      },
+      {
+        term: "Streaming Upload",
+        analogy:
+          "Passing a file forward bucket-by-bucket like a fire brigade instead of trying to hold an entire 25MB swimming pool in RAM at once.",
+      },
+    ],
+    startNodeId: "k8s-stage-1",
+    nodes: {
+      "k8s-stage-1": {
+        id: "k8s-stage-1",
+        stageIndex: 1,
+        title: "Inspect Pod Restarts",
+        subtitle:
+          "8:10 PM · Festival photo uploads spiked and users see 503 errors whenever they try to change their profile picture.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Pod",
+            analogy:
+              "One running copy of our photo upload app inside Kubernetes.",
+          },
+          {
+            term: "CrashLoopBackOff",
+            analogy:
+              "Kubernetes saying: 'This container keeps dying seconds after starting, so I'm pausing before trying again.'",
+          },
+          {
+            term: "Restart Count",
+            analogy:
+              "How many times a pod has crashed and restarted. A rising number (like 14) means something inside is killing the process.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Users trying to upload festival profile photos are hitting 503 errors because the upload pods keep crashing.",
+          stakes:
+            "Restarting the pods manually won't help—Kubernetes is already restarting them, and they keep dying.",
+          firstStep:
+            "Run `kubectl get pods` to see the pod status and restart counts.",
+        },
+        briefing: {
+          en: "Step 1: Inspect pod restarts. Users cannot upload profile photos and are getting 503 errors. Run kubectl get pods in the terminal to check the status and restart counts of our upload containers.",
+          hi: "चरण 1: पॉड रीस्टार्ट की जांच। यूज़र्स प्रोफ़ाइल फ़ोटो अपलोड नहीं कर पा रहे हैं। `kubectl get pods` चलाकर देखें कि कौन से पॉड क्रैश हो रहे हैं।",
+          kn: "ಹಂತ 1: ಪಾಡ್ ರೀಸ್ಟಾರ್ಟ್ ಪರಿಶೀಲನೆ. ಬಳಕೆದಾರರಿಗೆ ಪ್ರೊಫೈಲ್ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಲು ಆಗುತ್ತಿಲ್ಲ. `kubectl get pods` ರನ್ ಮಾಡಿ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `kubectl get pods`—notice `photo-uploader` is in `CrashLoopBackOff` with 14 restarts!",
+        metrics: {
+          errorRate: 62.5,
+          p99LatencyMs: 3900,
+          uptimeScore: 37.5,
+          revenueAtRiskUsd: 7400,
+          activeConnections: 1200,
+        },
+        logs: [
+          {
+            id: "k1-1",
+            timestamp: "20:10:02.100",
+            service: "ingress-nginx",
+            level: "ERROR",
+            message:
+              "503 Service Temporarily Unavailable: no live upstreams for photo-uploader:8080",
+            plain:
+              "The front door returned 503 because no healthy photo-uploader pods were alive to handle the upload.",
+            highlight: true,
+          },
+          {
+            id: "k1-2",
+            timestamp: "20:10:04.220",
+            service: "kubelet-node-04",
+            level: "CRITICAL",
+            message:
+              "Back-off restarting failed container photo-uploader in pod photo-uploader-6b9f",
+            plain:
+              "The photo-uploader container crashed again, so Kubernetes put it into CrashLoopBackOff.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "kubectl get pods",
+            aliases: ["k get pods", "kubectl get po"],
+            description: "Check the health status and restart count of all photo-uploader pods.",
+            output: [
+              "NAME                            READY   STATUS             RESTARTS   AGE",
+              "photo-uploader-6b9f4d8c2-4x9kp  0/1     CrashLoopBackOff   14         18m",
+              "photo-uploader-6b9f4d8c2-8m2ql  0/1     CrashLoopBackOff   13         18m",
+              "photo-uploader-6b9f4d8c2-9z1rv  1/1     Running            11         18m",
+              "user-profile-api-7a1c-2k8mp     1/1     Running            0          4d",
+              "NOTE: Only `photo-uploader` pods are crash-looping (11–14 restarts in 18 minutes).",
+            ],
+            unlocksClue: {
+              id: "clue-k8s-crashloop",
+              label: "photo-uploader in CrashLoopBackOff",
+              detail:
+                "All `photo-uploader` pods have 11–14 restarts in 18 minutes; other services are healthy.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "k1-describe",
+            label: "Inspect why Kubernetes is killing the container (`kubectl describe pod`)",
+            commandEquivalent: "echo 'moving to inspect pod termination reason'",
+            impactSummary:
+              "Moves to Step 2 to check the exact exit code and termination reason.",
+            riskLevel: "low",
+            nextNodeId: "k8s-stage-2",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["triage-first", "isolated-crashloop"],
+            isOptimal: true,
+            outcomeNote:
+              "Confirmed `photo-uploader` pods are crash-looping—ready to check the container exit reason.",
+          },
+          {
+            id: "k1-scale-pods",
+            label: "Scale `photo-uploader` from 3 pods to 15 pods without checking why it crashed",
+            commandEquivalent: "kubectl scale deployment/photo-uploader --replicas=15",
+            impactSummary:
+              "15 pods running the same crashing code will all crash-loop too and waste cluster RAM.",
+            riskLevel: "high",
+            nextNodeId: "k8s-terminal-degraded",
+            metricDelta: { errorRate: 15, uptimeScore: -15 },
+            scoreDelta: { diagnostics: 2, mitigation: 2, composure: 4, communication: 6 },
+            tags: ["blind-scale"],
+            isOptimal: false,
+            outcomeNote:
+              "All 15 replicas immediately entered CrashLoopBackOff because the root crash wasn't fixed.",
+          },
+        ],
+      },
+
+      "k8s-stage-2": {
+        id: "k8s-stage-2",
+        stageIndex: 2,
+        title: "Check Container Exit Reason",
+        subtitle:
+          "8:12 PM · Pods keep dying right after a user uploads a photo. Find out what killed them.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "OOMKilled",
+            analogy:
+              "'Out Of Memory Killed'—the container tried to use more RAM than its limit, so Linux terminated it on the spot.",
+          },
+          {
+            term: "Exit Code 137",
+            analogy:
+              "The standard number Linux prints when a container was forcefully killed (`SIGKILL`) for running out of memory.",
+          },
+          {
+            term: "Memory Limit (512Mi)",
+            analogy:
+              "The maximum RAM (512 megabytes) each pod is allowed to hold before Kubernetes steps in.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Every `photo-uploader` pod restarts cleanly, serves a few requests, and suddenly dies.",
+          stakes:
+            "Knowing whether it's a code crash, missing env var, or `OOMKilled` tells us what to look for in the code.",
+          firstStep:
+            "Run `kubectl describe pod photo-uploader-6b9f` to see the container's `Last State` and `Exit Code`.",
+        },
+        briefing: {
+          en: "Step 2: Check the container exit reason. Run kubectl describe pod photo-uploader-6b9f to inspect the last termination reason and exit code.",
+          hi: "चरण 2: कंटेनर बंद होने का कारण जांचें। `kubectl describe pod photo-uploader-6b9f` चलाकर एग्जिट कोड देखें।",
+          kn: "ಹಂತ 2: ಕಂಟೇನರ್ ನಿಂತ ಕಾರಣ ಪರಿಶೀಲಿಸಿ. `kubectl describe pod photo-uploader-6b9f` ರನ್ ಮಾಡಿ ಎಕ್ಸಿಟ್ ಕೋಡ್ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `kubectl describe pod photo-uploader-6b9f`—look at `Reason: OOMKilled` and `Exit Code: 137`.",
+        metrics: {
+          errorRate: 62.5,
+          p99LatencyMs: 3900,
+          uptimeScore: 37.5,
+          revenueAtRiskUsd: 7400,
+          activeConnections: 1200,
+        },
+        logs: [
+          {
+            id: "k2-1",
+            timestamp: "20:12:01.040",
+            service: "photo-uploader-6b9f",
+            level: "CRITICAL",
+            message:
+              "allocation failed: heap reached 511.8Mi / limit 512Mi while decoding 25MB festival upload",
+            plain:
+              "Memory jumped right to the 512MB ceiling while decoding a 25MB photo, causing an out-of-memory crash.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "kubectl describe pod photo-uploader-6b9f",
+            aliases: ["kubectl describe pod", "kubectl describe"],
+            description: "View container memory limits, termination reason, and exit code.",
+            output: [
+              "Container: photo-uploader",
+              "  Limits:   memory: 512Mi | cpu: 500m",
+              "  State:    Waiting (CrashLoopBackOff)",
+              "  Last State: Terminated",
+              "    Reason:     OOMKilled",
+              "    Exit Code:  137",
+              "Events: Warning BackOff — Container exceeded 512Mi memory limit during photo uploads.",
+            ],
+            unlocksClue: {
+              id: "clue-k8s-oom",
+              label: "OOMKilled (Exit Code 137 at 512Mi)",
+              detail:
+                "Pods are killed with Exit Code 137 (`OOMKilled`) because uploads exceed 512Mi RAM.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "k2-check-diff",
+            label: "Inspect recent code changes (`git diff HEAD~1`) to see what spiked RAM",
+            commandEquivalent: "echo 'checking recent photo-uploader code commit'",
+            impactSummary:
+              "Moves to Step 3 to find out why memory suddenly jumped above 512Mi.",
+            riskLevel: "low",
+            nextNodeId: "k8s-stage-3",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["oom-confirmed", "root-cause-first"],
+            isOptimal: true,
+            outcomeNote:
+              "Confirmed Exit Code 137 (`OOMKilled`)—moving to inspect the recent code commit.",
+          },
+          {
+            id: "k2-bump-ram",
+            label: "Ignore the code and bump the RAM limit to 2Gi right away",
+            commandEquivalent: "kubectl set resources deploy/photo-uploader --limits=memory=2Gi",
+            impactSummary:
+              "Only delays the crash when several 25MB uploads arrive together and wastes 4x memory cost.",
+            riskLevel: "medium",
+            nextNodeId: "k8s-terminal-degraded",
+            metricDelta: { errorRate: -20, uptimeScore: 20 },
+            scoreDelta: { diagnostics: 6, mitigation: 6, composure: 8, communication: 6 },
+            tags: ["masked-memory-leak"],
+            isOptimal: false,
+            outcomeNote:
+              "Raising RAM temporarily reduced crashes, but concurrent uncompressed uploads still caused OOMs later.",
+          },
+        ],
+      },
+
+      "k8s-stage-3": {
+        id: "k8s-stage-3",
+        stageIndex: 3,
+        title: "Inspect Commit Loading Full File Buffers",
+        subtitle:
+          "8:14 PM · `photo-uploader v1.9.3` shipped 25 minutes ago. Check what changed in the upload handler.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "File Buffer (RAM)",
+            analogy:
+              "Holding the entire uncompressed 25MB photo file inside memory before forwarding it—plus ~120MB of decoded pixel data!",
+          },
+          {
+            term: "Memory Spike",
+            analogy:
+              "If 4 users upload large photos at the exact same second, `4 × 150MB = 600MB`, blowing past the 512MB limit.",
+          },
+          {
+            term: "Code Diff",
+            analogy:
+              "A side-by-side comparison showing lines removed (`-`) and lines added (`+`) in the latest code update.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Pods were healthy for weeks until v1.9.3 shipped 25 minutes ago.",
+          stakes:
+            "Checking `git diff HEAD~1` confirms whether v1.9.3 started buffering whole 25MB uploads into RAM.",
+          firstStep:
+            "Run `git diff HEAD~1` in the terminal to inspect the exact lines changed in v1.9.3.",
+        },
+        briefing: {
+          en: "Step 3: Inspect the commit loading full file buffers. Run git diff HEAD~1 in the terminal to see how version 1.9.3 changed the photo upload code.",
+          hi: "चरण 3: कोड डिफ़ जांच। `git diff HEAD~1` चलाकर देखें कि v1.9.3 में फ़ोटो को पूरा RAM में लोड करने वाला बदलाव कहाँ है।",
+          kn: "ಹಂತ 3: ಕೋಡ್ ಬದಲಾವಣೆ ಪರಿಶೀಲನೆ. `git diff HEAD~1` ರನ್ ಮಾಡಿ ಫೋಟೋಗಳನ್ನು ಪೂರ್ತಿಯಾಗಿ RAM ಗೆ ಲೋಡ್ ಮಾಡಿದ ಬದಲಾವಣೆ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `git diff HEAD~1`—v1.9.3 replaced streaming `req.pipe(s3Stream)` with `await req.arrayBuffer()`!",
+        metrics: {
+          errorRate: 62.5,
+          p99LatencyMs: 3900,
+          uptimeScore: 37.5,
+          revenueAtRiskUsd: 7400,
+          activeConnections: 1200,
+        },
+        logs: [
+          {
+            id: "k3-1",
+            timestamp: "19:45:00.000",
+            service: "deploy-bot",
+            level: "INFO",
+            message:
+              "deployed photo-uploader v1.9.3 (commit 4e91a0b) — feat: filter preview buffer",
+            plain:
+              "Version 1.9.3 was released 25 minutes ago, shortly before the OOMKilled crashes started.",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "git diff HEAD~1",
+            aliases: ["git log -1 -p", "git diff"],
+            description: "Inspect the code lines changed in `photo-uploader` v1.9.3.",
+            output: [
+              "commit 4e91a0b (25m ago) — feat: add uncompressed preview buffer (v1.9.3)",
+              "--- a/src/uploadHandler.ts",
+              "+++ b/src/uploadHandler.ts",
+              "- await pipeline(req, sharpStream().resize(512), s3UploadStream());",
+              "+ // load full uncompressed file into RAM before upload",
+              "+ const fullBuffer = Buffer.from(await req.arrayBuffer()); // ~25MB raw + 120MB bitmap",
+              "+ const processed = await sharp(fullBuffer).toBuffer();",
+            ],
+            unlocksClue: {
+              id: "clue-k8s-buffer",
+              label: "v1.9.3 Buffers Full 25MB Photos in RAM",
+              detail:
+                "Commit 4e91a0b replaced streaming `pipeline(...)` with `Buffer.from(await req.arrayBuffer())`.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "k3-prep-rollback",
+            label: "Root cause confirmed — prepare to roll back to streaming build v1.9.2",
+            commandEquivalent: "kubectl rollout history deployment/photo-uploader",
+            impactSummary:
+              "Moves to Step 4 to switch back to the streaming upload build cleanly.",
+            riskLevel: "low",
+            nextNodeId: "k8s-stage-4",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["git-diff-verified", "buffer-oom-found"],
+            isOptimal: true,
+            outcomeNote:
+              "Confirmed commit 4e91a0b replaced streaming with full in-memory buffers—revision 18 (v1.9.2) is clean.",
+          },
+          {
+            id: "k3-disable-limits",
+            label: "Remove the 512Mi memory limit completely so pods never OOMKill",
+            commandEquivalent: "kubectl patch deploy/photo-uploader --type=json -p='[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/resources/limits/memory\"}]'",
+            impactSummary:
+              "Lets pods eat all RAM on the node and crash neighboring healthy services!",
+            riskLevel: "high",
+            nextNodeId: "k8s-terminal-degraded",
+            metricDelta: { errorRate: 10, uptimeScore: -10 },
+            scoreDelta: { diagnostics: 4, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["removed-memory-limit"],
+            isOptimal: false,
+            outcomeNote:
+              "Removing memory limits caused pods to starve other services on the Kubernetes node.",
+          },
+        ],
+      },
+
+      "k8s-stage-4": {
+        id: "k8s-stage-4",
+        stageIndex: 4,
+        title: "Roll Back to Streaming Upload Build",
+        subtitle:
+          "8:16 PM · Revision 18 (`v1.9.2`) streams uploads in tiny chunks using under 100Mi RAM.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Streaming Upload",
+            analogy:
+              "Reading and resizing a photo in tiny 64KB chunks as it arrives, so RAM stays flat at ~95MB even for big files.",
+          },
+          {
+            term: "Rollback (rollout undo)",
+            analogy:
+              "Restoring the previous healthy container image (`v1.9.2`) in seconds.",
+          },
+          {
+            term: "Backpressure",
+            analogy:
+              "Slowing down how fast bytes are read from the network when S3 or CPU is busy, instead of piling everything in RAM.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "You proved v1.9.3 buffers whole 25MB images in memory, while v1.9.2 streamed them safely.",
+          stakes:
+            "Rolling back to v1.9.2 brings all 3 pods back to `Running` with under 100Mi RAM each.",
+          firstStep:
+            "Execute `kubectl rollout undo deployment/photo-uploader --to-revision=18` below.",
+        },
+        briefing: {
+          en: "Step 4: Roll back to the streaming upload build. Run the rollback command to restore version 1.9.2 so photo uploads stream in small chunks without hitting the 512 megabyte memory limit.",
+          hi: "चरण 4: स्ट्रीमिंग बिल्ड पर रोलबैक। सुरक्षित v1.9.2 पर वापस जाएं ताकि फ़ोटो छोटे चंक्स में स्ट्रीम हों और मेमोरी न भरे।",
+          kn: "ಹಂತ 4: ಸ್ಟ್ರೀಮಿಂಗ್ ಬಿಲ್ಡ್‌ಗೆ ರೋಲ್‌ಬ್ಯಾಕ್. RAM ತುಂಬದಂತೆ ಸುರಕ್ಷಿತ v1.9.2 ಗೆ ಹಿಂತಿರುಗಿ.",
+        },
+        guidedHint:
+          "Pick `kubectl rollout undo deployment/photo-uploader --to-revision=18` to restore streaming uploads.",
+        metrics: {
+          errorRate: 62.5,
+          p99LatencyMs: 3900,
+          uptimeScore: 37.5,
+          revenueAtRiskUsd: 7400,
+          activeConnections: 1200,
+        },
+        logs: [
+          {
+            id: "k4-1",
+            timestamp: "20:16:01.000",
+            service: "kubelet-node-04",
+            level: "WARN",
+            message:
+              "photo-uploader-6b9f still CrashLooping; revision 18 (v1.9.2) available for undo",
+            plain:
+              "Pods are still crashing on v1.9.3, and the healthy v1.9.2 build is ready for rollback.",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "kubectl rollout history deployment/photo-uploader",
+            aliases: ["rollout history"],
+            description: "Check the saved revision numbers for `photo-uploader`.",
+            output: [
+              "REVISION  CHANGE-CAUSE",
+              "18        v1.9.2 — streaming pipeline (avg memory 96Mi)",
+              "19        v1.9.3 — full buffer preview (OOMKilled at 512Mi)",
+            ],
+            unlocksClue: {
+              id: "clue-k8s-rev18",
+              label: "Revision 18 (v1.9.2) Uses Only 96Mi RAM",
+              detail: "Rolling back to revision 18 restores streaming uploads cleanly.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "k4-rollback",
+            label: "Roll back `photo-uploader` to streaming build v1.9.2 (revision 18)",
+            commandEquivalent:
+              "kubectl rollout undo deployment/photo-uploader --to-revision=18",
+            impactSummary:
+              "Restores streaming uploads—memory drops from 512Mi (OOM) down to ~96Mi per pod.",
+            riskLevel: "low",
+            nextNodeId: "k8s-stage-5",
+            metricDelta: {
+              errorRate: -62.1,
+              p99LatencyMs: -3620,
+              uptimeScore: 62.1,
+              revenueAtRiskUsd: -7400,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 22, composure: 20, communication: 18 },
+            tags: ["safe-rollback", "streaming-restored"],
+            isOptimal: true,
+            outcomeNote:
+              "Rollback to v1.9.2 succeeded—all 3 pods came up `Running` at 96Mi RAM with zero OOMs!",
+          },
+          {
+            id: "k4-bump-instead",
+            label: "Cancel rollback and just double RAM to 1Gi on v1.9.3",
+            commandEquivalent: "kubectl set resources deploy/photo-uploader --limits=memory=1Gi",
+            impactSummary:
+              "Leaves the wasteful full-buffer bug in place and still OOMs under 6+ concurrent uploads.",
+            riskLevel: "medium",
+            nextNodeId: "k8s-terminal-degraded",
+            metricDelta: { errorRate: -40, uptimeScore: 40 },
+            scoreDelta: { diagnostics: 4, mitigation: 6, composure: 8, communication: 6 },
+            tags: ["masked-memory-leak"],
+            isOptimal: false,
+            outcomeNote:
+              "Increasing RAM didn't fix the buffering bug; concurrent festival uploads still triggered OOMs.",
+          },
+        ],
+      },
+
+      "k8s-stage-5": {
+        id: "k8s-stage-5",
+        stageIndex: 5,
+        title: "Verify Pod Stability & Submit RCA",
+        subtitle:
+          "8:18 PM · Pods rolled back to v1.9.2. Confirm all pods stay `Running` with 0 restarts and add an upload guardrail.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Pod Stability",
+            analogy:
+              "Checking that `READY` is `1/1`, `STATUS` is `Running`, and `RESTARTS` stays at `0` even while users upload photos.",
+          },
+          {
+            term: "Upload Size Guardrail",
+            analogy:
+              "Rejecting oversized files (>10MB) at the edge and keeping a load test in CI so full-file buffering can't sneak back in.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Profile photo uploads are working again on v1.9.2.",
+          stakes:
+            "Verify pod stability (`kubectl get pods`), then add a max upload size + memory CI guardrail and close with an RCA.",
+          firstStep:
+            "Run `kubectl get pods` to confirm all 3 pods are `Running` with `0` restarts, then submit the RCA.",
+        },
+        briefing: {
+          en: "Step 5: Verify pod stability and submit your RCA. Run kubectl get pods to confirm all photo-uploader containers are running stably with zero restarts, then add an upload size guardrail and submit your post-mortem.",
+          hi: "चरण 5: पॉड स्थिरता जांच और RCA। `kubectl get pods` चलाकर पुष्टि करें कि सभी पॉड्स बिना रीस्टार्ट के चल रहे हैं और RCA सबमिट करें।",
+          kn: "ಹಂತ 5: ಪಾಡ್ ಸ್ಥಿರತೆ ಪರಿಶೀಲನೆ ಮತ್ತು RCA. `kubectl get pods` ರನ್ ಮಾಡಿ ಎಲ್ಲಾ ಪಾಡ್‌ಗಳು `Running` ಇವೆಯೇ ಎಂದು ನೋಡಿ RCA ಸಲ್ಲಿಸಿ.",
+        },
+        guidedHint:
+          "Run `kubectl get pods`, then select the option that adds an upload size guardrail and submits the RCA.",
+        metrics: {
+          errorRate: 0.4,
+          p99LatencyMs: 280,
+          uptimeScore: 99.6,
+          revenueAtRiskUsd: 0,
+          activeConnections: 1150,
+        },
+        logs: [
+          {
+            id: "k5-1",
+            timestamp: "20:18:04.100",
+            service: "photo-uploader-v192",
+            level: "INFO",
+            message:
+              "3/3 pods Running | memory=96Mi/512Mi | upload_success_rate=99.8%",
+            plain:
+              "All 3 upload pods are healthy, using under 20% of their RAM limit, and 99.8% of uploads succeed.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "kubectl get pods",
+            aliases: ["k get pods", "curl -s http://photo-uploader:8080/health"],
+            description: "Verify all `photo-uploader` pods are `1/1 Running` with `0` restarts.",
+            output: [
+              "NAME                            READY   STATUS    RESTARTS   MEM",
+              "photo-uploader-5c2d9a1b4-1a2bc  1/1     Running   0          96Mi/512Mi",
+              "photo-uploader-5c2d9a1b4-4d5ef  1/1     Running   0          94Mi/512Mi",
+              "photo-uploader-5c2d9a1b4-7g8hi  1/1     Running   0          98Mi/512Mi",
+              "STATUS: All 3 pods stable, streaming uploads active, 0 OOMKills.",
+            ],
+            unlocksClue: {
+              id: "clue-k8s-stable",
+              label: "3/3 Pods Running at 96Mi RAM",
+              detail:
+                "Verified zero restarts and flat ~96Mi memory usage under live festival upload traffic.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "k5-guardrail-rca",
+            label: "Enforce 10MB max upload guardrail, add memory test & submit RCA",
+            commandEquivalent:
+              "ingress config set max-body-size=10m && statuspage resolve --rca",
+            impactSummary:
+              "Prevents giant raw buffers from crashing pods again and records a clear RCA.",
+            riskLevel: "low",
+            nextNodeId: "k8s-terminal-resolved",
+            metricDelta: { errorRate: -0.3, uptimeScore: 0.35 },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 18, communication: 24 },
+            tags: ["pod-stability-verified", "streaming-guardrail", "blameless-rca"],
+            isOptimal: true,
+            outcomeNote:
+              "Upload size guardrail active and incident closed with 3/3 stable pods.",
+          },
+          {
+            id: "k5-close-no-guardrail",
+            label: "Close the incident without adding any upload size or memory guardrail",
+            commandEquivalent: "statuspage resolve --skip-guardrail",
+            impactSummary:
+              "Works for now, but future code changes could reintroduce full-file RAM buffering.",
+            riskLevel: "medium",
+            nextNodeId: "k8s-terminal-degraded",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 10, mitigation: 10, composure: 12, communication: 8 },
+            tags: ["skipped-guardrail"],
+            isOptimal: false,
+            outcomeNote:
+              "Pods recovered, though skipping the upload guardrail left the service open to future OOM regressions.",
+          },
+        ],
+      },
+
+      "k8s-terminal-resolved": {
+        id: "k8s-terminal-resolved",
+        stageIndex: 5,
+        title: "Fixed — photo uploads are stable",
+        subtitle: "3/3 pods Running at 96Mi RAM with zero OOMKills.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Great job! You spotted CrashLoopBackOff in kubectl get pods, found OOMKilled Exit Code 137 in kubectl describe, caught the full-buffer commit in git diff, rolled back to the streaming build, and verified pod stability.",
+          hi: "बहुत बढ़िया! आपने OOMKilled (Exit Code 137) और मेमोरी बफ़र बग पकड़कर स्ट्रीमिंग बिल्ड पर रोलबैक किया और सभी पॉड्स को स्थिर किया।",
+          kn: "ಅದ್ಭುತ ಕೆಲಸ! ನೀವು OOMKilled (Exit Code 137) ಕಾರಣವನ್ನು ಕಂಡುಹಿಡಿದು ಸ್ಟ್ರೀಮಿಂಗ್ ಬಿಲ್ಡ್‌ಗೆ ರೋಲ್‌ಬ್ಯಾಕ್ ಮಾಡಿದ್ದೀರಿ.",
+        },
+        guidedHint: "Open your scorecard to read the review and copy your lab report.",
+        metrics: {
+          errorRate: 0.1,
+          p99LatencyMs: 260,
+          uptimeScore: 99.95,
+          revenueAtRiskUsd: 0,
+          activeConnections: 1150,
+        },
+        logs: [
+          {
+            id: "k-end-ok",
+            timestamp: "20:19:00.000",
+            service: "incident-commander",
+            level: "INFO",
+            message:
+              "INC-K8S-503 RESOLVED — v1.9.2 streaming active, 3/3 pods Running at 96Mi RAM.",
+            plain:
+              "The incident is closed: photo uploads work smoothly and pods are stable.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "RESOLVED",
+          headline: "CrashLoopBackOff resolved with streaming uploads",
+          summary:
+            "You diagnosed Exit Code 137 (`OOMKilled`), traced the 25MB RAM buffering commit, rolled back to streaming v1.9.2, and verified pod stability.",
+          postmortemKeyTakeaway:
+            "Stream large user uploads in chunks instead of loading whole files into RAM, and always check `kubectl describe pod` for `OOMKilled` before scaling.",
+        },
+      },
+
+      "k8s-terminal-degraded": {
+        id: "k8s-terminal-degraded",
+        stageIndex: 5,
+        title: "Fixed, with avoidable pod instability",
+        subtitle: "Scaling crashing pods, raising RAM blindly, or skipping guardrails delayed recovery.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Uploads recovered after intervention, though scaling crashing pods or masking the memory bug left avoidable impact. Open your scorecard to review the streaming rollback path.",
+          hi: "अपलोड सेवा बहाल हो गई है, लेकिन क्रैश हो रहे पॉड्स बढ़ाने या रैम बढ़ाने से समस्या पूरी तरह नहीं सुलझी थी। स्कोरकार्ड देखें।",
+          kn: "ಅಪ್‌ಲೋಡ್ ಸೇವೆ ಮರಳಿದೆ, ಆದರೆ ಕ್ರ್ಯಾಶ್ ಆಗುತ್ತಿದ್ದ ಪಾಡ್‌ಗಳನ್ನು ಹೆಚ್ಚಿಸಿದ್ದರಿಂದ ಹೆಚ್ಚುವರಿ ತೊಂದರೆಯಾಯಿತು.",
+        },
+        guidedHint: "Open your scorecard to review why rolling back the buffer commit was cleaner.",
+        metrics: {
+          errorRate: 4.5,
+          p99LatencyMs: 780,
+          uptimeScore: 91.5,
+          revenueAtRiskUsd: 1800,
+          activeConnections: 1100,
+        },
+        logs: [
+          {
+            id: "k-end-deg",
+            timestamp: "20:20:00.000",
+            service: "incident-commander",
+            level: "WARN",
+            message:
+              "INC-K8S-503 CONTAINED (DEGRADED) — memory leak masked or guardrail skipped.",
+            plain:
+              "Fixed, but scaling crashing pods or skipping guardrails reduced reliability.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "DEGRADED",
+          headline: "Restored, after avoidable OOM instability",
+          summary:
+            "Blindly scaling pods or bumping RAM limits masked the full-file buffer regression instead of rolling back to streaming.",
+          postmortemKeyTakeaway:
+            "When `kubectl describe pod` shows `OOMKilled (Exit 137)`, inspect recent diffs for memory allocations rather than scaling crashing replicas.",
+        },
+      },
+    },
+  },
+
+  "dns-522": {
+    id: "dns-522",
+    code: "INC-DNS-522",
+    title: "Push Notification Webhook Storm",
+    companyContext: "AlertWave Messaging — OTP & push delivery workers",
+    difficulty: "P1 Critical",
+    estimatedMinutes: 5,
+    totalSteps: 5,
+    stack: ["Message Queue", "Worker Pods", "YAML Config", "SMS Partner Gateway"],
+    concepts: [
+      {
+        term: "Message Queue",
+        analogy:
+          "A waiting line for background tasks (like sending OTPs and push alerts) so workers can process them one by one.",
+      },
+      {
+        term: "Retry Thundering Herd",
+        analogy:
+          "When thousands of workers fail and immediately try again at the exact same millisecond, hammering the partner gateway harder and harder.",
+      },
+      {
+        term: "Exponential Backoff + Jitter",
+        analogy:
+          "Waiting longer after each failure (1s, 2s, 4s) plus a tiny random delay (`jitter`) so workers don't all hit the gateway in lockstep.",
+      },
+    ],
+    startNodeId: "dns-stage-1",
+    nodes: {
+      "dns-stage-1": {
+        id: "dns-stage-1",
+        stageIndex: 1,
+        title: "Triage Queue Depth & Worker CPU",
+        subtitle:
+          "11:05 AM · Our external SMS/notification partner slowed down, and now 482,000 OTPs and alerts are backed up.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Queue Depth",
+            analogy:
+              "How many messages are currently sitting in line waiting to be delivered. Normal is under 500; ours is 482,000!",
+          },
+          {
+            term: "Worker CPU",
+            analogy:
+              "How busy our background sender containers are. At 99% CPU, they are spinning nonstop instead of waiting nicely.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "OTPs and push alerts are severely delayed because 482,000 jobs are stuck in the queue and worker CPU is at 99%.",
+          stakes:
+            "Adding more worker pods right now will blast the slow SMS partner with even more traffic and get our account rate-limited.",
+          firstStep:
+            "Run `queue-cli stats` and `kubectl get pods` to measure the backlog and see why worker CPU is maxed out.",
+        },
+        briefing: {
+          en: "Step 1: Triage queue depth and worker CPU. Our external SMS gateway slowed down, and now nearly half a million alerts are stuck while worker CPU is at 99 percent. Run queue-cli stats and kubectl get pods to see what the workers are doing.",
+          hi: "चरण 1: क्यू डेप्थ और वर्कर CPU की जांच। बाहरी SMS गेटवे धीमा होने से 4.8 लाख अलर्ट फंस गए हैं। `queue-cli stats` और `kubectl get pods` चलाकर स्थिति देखें।",
+          kn: "ಹಂತ 1: ಕ್ಯೂ ಡೆಪ್ತ್ ಮತ್ತು ವರ್ಕರ್ CPU ಪರಿಶೀಲನೆ. ಬಾಹ್ಯ SMS ಗೇಟ್‌ವೇ ನಿಧಾನವಾದ ಕಾರಣ 4.8 ಲಕ್ಷ ಸಂದೇಶಗಳು ಬಾಕಿ ಇವೆ. `queue-cli stats` ಮತ್ತು `kubectl get pods` ರನ್ ಮಾಡಿ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `queue-cli stats` and `kubectl get pods`—notice retries are firing at 18,400 req/sec with zero pause!",
+        metrics: {
+          errorRate: 58.0,
+          p99LatencyMs: 6400,
+          uptimeScore: 42.0,
+          revenueAtRiskUsd: 9600,
+          activeConnections: 18400,
+        },
+        logs: [
+          {
+            id: "w1-1",
+            timestamp: "11:05:01.050",
+            service: "notify-worker-8c1a",
+            level: "ERROR",
+            message:
+              "webhook_failed status=504 partner=sms-gw latency=4800ms; retrying immediately (attempt 31/50)",
+            plain:
+              "The SMS partner timed out, and our worker immediately retried for the 31st time with no waiting.",
+            highlight: true,
+          },
+          {
+            id: "w1-2",
+            timestamp: "11:05:02.410",
+            service: "notify-worker-3f9b",
+            level: "CRITICAL",
+            message:
+              "partner_429: Too Many Requests from AlertWave (18,400 req/s) — throttling active",
+            plain:
+              "The SMS partner is blocking us with 429 errors because our workers are hitting them 18,400 times a second.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "queue-cli stats",
+            aliases: ["queue stats"],
+            description: "Inspect how many notifications are waiting and how fast workers are retrying.",
+            output: [
+              "queue_depth: 482,190 messages (normal < 500)",
+              "outbound_rate: 18,400 req/sec (94% are immediate retries!)",
+              "delivery_success_rate: 12.4%",
+              "partner_sms_gw_status: 504 slow / 429 rate-limiting",
+            ],
+            unlocksClue: {
+              id: "clue-dns-queue",
+              label: "94% of Traffic Is Immediate Retries",
+              detail:
+                "Workers are firing 18,400 req/sec—mostly instant retries—pushing the SMS partner into 429 throttling.",
+            },
+          },
+          {
+            command: "kubectl get pods",
+            aliases: ["k get pods", "kubectl get po"],
+            description: "Check CPU and memory usage of the notification worker pods.",
+            output: [
+              "NAME                            READY   STATUS    RESTARTS   CPU",
+              "notify-worker-8c1a4b-2x1kp      1/1     Running   0          99%",
+              "notify-worker-8c1a4b-7m9ql      1/1     Running   0          98%",
+              "notify-worker-8c1a4b-9p4rv      1/1     Running   0          99%",
+              "NOTE: Workers are running at 99% CPU spinning in tight retry loops.",
+            ],
+            unlocksClue: {
+              id: "clue-dns-cpu",
+              label: "Workers Spinning at 99% CPU",
+              detail: "All worker pods are healthy (0 restarts) but pegged at 99% CPU retrying.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "w1-inspect-config",
+            label: "Inspect the retry worker configuration (`cat config/queue.yaml`)",
+            commandEquivalent: "echo 'inspecting retry worker configuration'",
+            impactSummary:
+              "Moves to Step 2 to see why workers are retrying immediately with zero pause.",
+            riskLevel: "low",
+            nextNodeId: "dns-stage-2",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["triage-first", "queue-inspected"],
+            isOptimal: true,
+            outcomeNote:
+              "Spotted 94% retry traffic at 18,400 req/sec—moving to inspect `config/queue.yaml`.",
+          },
+          {
+            id: "w1-scale-workers",
+            label: "Scale `notify-worker` pods from 3 to 30 to clear the 482k queue faster",
+            commandEquivalent: "kubectl scale deployment/notify-worker --replicas=30",
+            impactSummary:
+              "Multiplies retry traffic by 10x and gets AlertWave IP-banned by the SMS partner!",
+            riskLevel: "high",
+            nextNodeId: "dns-terminal-degraded",
+            metricDelta: { errorRate: 35, uptimeScore: -35, revenueAtRiskUsd: 15000 },
+            scoreDelta: { diagnostics: 2, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["amplified-thundering-herd"],
+            isOptimal: false,
+            outcomeNote:
+              "Scaling to 30 workers flooded the partner with 100k+ req/sec and triggered a temporary IP block.",
+          },
+        ],
+      },
+
+      "dns-stage-2": {
+        id: "dns-stage-2",
+        stageIndex: 2,
+        title: "Inspect Retry Worker Config",
+        subtitle:
+          "11:07 AM · Why are workers retrying 50 times with zero pause between attempts?",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Retry Loop",
+            analogy:
+              "When an app automatically tries a failed request again. Great for tiny network hiccups, dangerous if there's no pause!",
+          },
+          {
+            term: "Zero-Delay Config",
+            analogy:
+              "Setting `retry_delay_ms: 0` tells every worker to try again instantaneously—turning one outage into a self-inflicted DDoS attack.",
+          },
+          {
+            term: "Downstream Gateway",
+            analogy:
+              "The external SMS/notification service we depend on—if it slows down, we must slow down too instead of hammering it.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Our worker pods are sending 18,400 requests per second to a partner gateway that is already struggling.",
+          stakes:
+            "We need to inspect `config/queue.yaml` to see the exact retry settings before touching the consumers.",
+          firstStep:
+            "Run `cat config/queue.yaml` in the terminal.",
+        },
+        briefing: {
+          en: "Step 2: Inspect the retry worker configuration. Run cat config/queue.yaml in the terminal to check the delay, backoff, and dead-letter queue settings.",
+          hi: "चरण 2: रीट्राई कॉन्फ़िग की जांच। `cat config/queue.yaml` चलाकर देखें कि रीट्राई डिले और बैकऑफ़ सेटिंग क्या है।",
+          kn: "ಹಂತ 2: ರೀಟ್ರೈ ಕಾನ್ಫಿಗ್ ಪರಿಶೀಲನೆ. `cat config/queue.yaml` ರನ್ ಮಾಡಿ ಬ್ಯಾಕ್‌ಆಫ್ ಸೆಟ್ಟಿಂಗ್ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `cat config/queue.yaml`—notice `retry_delay_ms: 0`, `backoff: none`, and `max_retries: 50`!",
+        metrics: {
+          errorRate: 58.0,
+          p99LatencyMs: 6400,
+          uptimeScore: 42.0,
+          revenueAtRiskUsd: 9600,
+          activeConnections: 18400,
+        },
+        logs: [
+          {
+            id: "w2-1",
+            timestamp: "11:07:02.000",
+            service: "notify-worker-8c1a",
+            level: "WARN",
+            message:
+              "loaded config/queue.yaml: retry_delay_ms=0 backoff=none max_retries=50 jitter=false",
+            plain:
+              "The queue config tells workers to retry 50 times with zero delay and no backoff.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "cat config/queue.yaml",
+            aliases: ["cat queue.yaml", "cat config"],
+            description: "Read the notification queue and retry configuration file.",
+            output: [
+              "queue:",
+              "  name: notifications_outbound",
+              "  retry_delay_ms: 0        # BUG: retries immediately with 0ms wait!",
+              "  backoff: none",
+              "  jitter: false",
+              "  max_retries: 50",
+              "  dlq_enabled: false       # BUG: stuck retries block fresh OTPs!",
+            ],
+            unlocksClue: {
+              id: "clue-dns-config",
+              label: "Zero-Delay Infinite Retry Config Found",
+              detail:
+                "`config/queue.yaml` has `retry_delay_ms: 0`, `backoff: none`, `max_retries: 50`, and `dlq_enabled: false`.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "w2-move-pause",
+            label: "Config bug confirmed — move to pause the aggressive retry consumer",
+            commandEquivalent: "echo 'preparing to pause aggressive retry consumer'",
+            impactSummary:
+              "Moves to Step 3 to stop hammering the partner gateway while keeping messages safe in the queue.",
+            riskLevel: "low",
+            nextNodeId: "dns-stage-3",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["config-bug-found"],
+            isOptimal: true,
+            outcomeNote:
+              "Found `retry_delay_ms: 0` and `backoff: none` in `config/queue.yaml`—moving to stop the storm.",
+          },
+          {
+            id: "w2-purge-all",
+            label: "Delete all 482,000 queued messages right now to clear the backlog",
+            commandEquivalent: "queue-cli purge --queue=notifications_outbound --force",
+            impactSummary:
+              "Permanently drops 482,000 customer OTPs, receipts, and security alerts!",
+            riskLevel: "high",
+            nextNodeId: "dns-terminal-degraded",
+            metricDelta: { errorRate: 20, uptimeScore: -20, revenueAtRiskUsd: 22000 },
+            scoreDelta: { diagnostics: 4, mitigation: -10, composure: 2, communication: 4 },
+            tags: ["data-loss", "purged-live-queue"],
+            isOptimal: false,
+            outcomeNote:
+              "Purging the live queue dropped 482k real customer OTPs and notifications.",
+          },
+        ],
+      },
+
+      "dns-stage-3": {
+        id: "dns-stage-3",
+        stageIndex: 3,
+        title: "Pause Aggressive Retry Consumer",
+        subtitle:
+          "11:09 AM · Before fixing the backoff config, stop the 18,400 req/sec storm hitting the SMS partner.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Consumer Pause",
+            analogy:
+              "Temporarily pausing the workers reading old failed retries so messages stay safely in the queue while the partner recovers.",
+          },
+          {
+            term: "Traffic Amplification",
+            analogy:
+              "When 1 failed OTP turns into 50 instant retry requests, multiplying normal traffic by 50x.",
+          },
+          {
+            term: "Rate Limit (429)",
+            analogy:
+              "The partner server saying 'You're sending too fast—slow down!' (`HTTP 429 Too Many Requests`).",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Every second we keep retrying at 18,400 req/sec, the SMS partner rejects even our brand-new OTPs.",
+          stakes:
+            "Pausing the aggressive retry consumer lets the partner recover in seconds without losing a single message.",
+          firstStep:
+            "Check `curl -I https://sms-gw.partner.io/health` if you want to confirm partner pressure, then pause the aggressive retry consumer.",
+        },
+        briefing: {
+          en: "Step 3: Pause the aggressive retry consumer. Stop the workers from hammering the partner gateway at 18,000 requests per second so messages stay safely queued while we fix the backoff settings.",
+          hi: "चरण 3: आक्रामक रीट्राई कंज्यूमर को रोकें। पार्टनर गेटवे पर ट्रैफ़िक दबाव कम करने के लिए रीट्राई कंज्यूमर को पॉज़ करें।",
+          kn: "ಹಂತ 3: ಆಕ್ರಮಣಕಾರಿ ರೀಟ್ರೈ ಕನ್ಸ್ಯೂಮರ್ ನಿಲ್ಲಿಸಿ. ಪಾರ್ಟ್ನರ್ ಗೇಟ್‌ವೇ ಮೇಲಿನ ಒತ್ತಡ ಕಡಿಮೆ ಮಾಡಲು ರೀಟ್ರೈ ಕನ್ಸ್ಯೂಮರ್ ಅನ್ನು ಪಾಸ್ ಮಾಡಿ.",
+        },
+        guidedHint:
+          "Pick `queue-cli consumer pause --group=retry-fast` so the SMS gateway can breathe.",
+        metrics: {
+          errorRate: 58.0,
+          p99LatencyMs: 6400,
+          uptimeScore: 42.0,
+          revenueAtRiskUsd: 9600,
+          activeConnections: 18400,
+        },
+        logs: [
+          {
+            id: "w3-1",
+            timestamp: "11:09:01.200",
+            service: "sms-gw-partner",
+            level: "ERROR",
+            message:
+              "HTTP 429 Too Many Requests: AlertWave retry burst exceeding 15,000 req/s cap",
+            plain:
+              "The SMS partner is blocking us because our retry storm is way over their 15,000 req/s limit.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -I https://sms-gw.partner.io/health",
+            aliases: ["curl partner", "curl sms"],
+            description: "Check whether the SMS partner is recovering or still overwhelmed by retries.",
+            output: [
+              "HTTP/2 429 Too Many Requests | retry-after: 10s",
+              "x-rate-limit-remaining: 0",
+              "NOTE: Pausing our retry consumer will drop outbound traffic by 94% within 3 seconds.",
+            ],
+            unlocksClue: {
+              id: "clue-dns-429",
+              label: "Partner Gateway Requesting Pause (429)",
+              detail:
+                "Partner returns `429 Retry-After: 10s`—pausing our retry loop immediately lifts the throttle.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "w3-pause-consumer",
+            label: "Pause the aggressive retry consumer (`retry-fast`) while keeping fresh OTPs flowing",
+            commandEquivalent: "queue-cli consumer pause --group=retry-fast",
+            impactSummary:
+              "Cuts outbound traffic by 94%, lets the SMS partner recover, and keeps queued messages safe.",
+            riskLevel: "low",
+            nextNodeId: "dns-stage-4",
+            metricDelta: {
+              errorRate: -38.0,
+              p99LatencyMs: -4200,
+              uptimeScore: 38.0,
+              revenueAtRiskUsd: -6200,
+              activeConnections: -15800,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 20, communication: 18 },
+            tags: ["shed-retry-storm", "preserved-fresh-otps"],
+            isOptimal: true,
+            outcomeNote:
+              "Paused `retry-fast` consumer—outbound rate dropped from 18.4k to 1.1k req/s and fresh OTPs began succeeding!",
+          },
+          {
+            id: "w3-keep-running",
+            label: "Leave `retry-fast` running so old messages don't wait",
+            commandEquivalent: "echo 'leaving retry-fast active at 18.4k req/s'",
+            impactSummary:
+              "Keeps triggering 429 blocks, so neither old alerts nor fresh OTPs get delivered.",
+            riskLevel: "high",
+            nextNodeId: "dns-terminal-degraded",
+            metricDelta: { errorRate: 18, uptimeScore: -18 },
+            scoreDelta: { diagnostics: 4, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["prolonged-429-storm"],
+            isOptimal: false,
+            outcomeNote:
+              "Leaving the retry storm running kept the SMS partner throttled and blocked new OTPs.",
+          },
+        ],
+      },
+
+      "dns-stage-4": {
+        id: "dns-stage-4",
+        stageIndex: 4,
+        title: "Enable Backoff with Jitter & Drain DLQ",
+        subtitle:
+          "11:11 AM · Fresh OTPs are flowing again! Now fix `queue.yaml` and safely drain the paused backlog.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Exponential Backoff",
+            analogy:
+              "Waiting 1s, then 2s, then 4s, then 8s after failures—giving a struggling server room to recover.",
+          },
+          {
+            term: "Jitter",
+            analogy:
+              "Adding a small random offset to each worker's timer so 1,000 workers don't wake up at the exact same second.",
+          },
+          {
+            term: "Dead-Letter Queue (DLQ)",
+            analogy:
+              "A side parking lot for messages that still fail after 5 retries, so they never clog fresh OTPs.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "The retry storm stopped and fresh OTPs are succeeding, while ~420k backlog messages wait safely.",
+          stakes:
+            "If we resume without exponential backoff + jitter and a Dead-Letter Queue, the storm will start right back up.",
+          firstStep:
+            "Inspect the backlog with `queue-cli dlq inspect`, then apply exponential backoff + jitter + DLQ and drain smoothly.",
+        },
+        briefing: {
+          en: "Step 4: Enable exponential backoff with jitter and drain the dead-letter queue. Inspect the backlog, then update queue.yaml to enable backoff, jitter, and DLQ routing before resuming delivery.",
+          hi: "चरण 4: एक्सपोनेंशियल बैकऑफ़ और जिटर चालू करें। `queue-cli dlq inspect` देखें, फिर बैकऑफ़, जिटर और DLQ सक्षम करके बैकलॉग ड्रेन करें।",
+          kn: "ಹಂತ 4: ಎಕ್ಸ್‌ಪೋನೆನ್ಶಿಯಲ್ ಬ್ಯಾಕ್‌ಆಫ್ ಮತ್ತು ಜಿಟರ್ ಆನ್ ಮಾಡಿ. ಬ್ಯಾಕ್‌ಆಫ್, ಜಿಟರ್ ಮತ್ತು DLQ ಸಕ್ರಿಯಗೊಳಿಸಿ ಕ್ಯೂ ಡ್ರೈನ್ ಮಾಡಿ.",
+        },
+        guidedHint:
+          "Run `queue-cli dlq inspect`, then choose the option that enables exponential backoff with jitter + DLQ.",
+        metrics: {
+          errorRate: 20.0,
+          p99LatencyMs: 2200,
+          uptimeScore: 80.0,
+          revenueAtRiskUsd: 3400,
+          activeConnections: 2600,
+        },
+        logs: [
+          {
+            id: "w4-1",
+            timestamp: "11:11:02.000",
+            service: "sms-gw-partner",
+            level: "INFO",
+            message:
+              "fresh_otp_delivery=96.2% latency=240ms; paused_retry_backlog=420,100",
+            plain:
+              "New OTP deliveries are already back to 96.2% success; 420k paused retries are waiting safely.",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "queue-cli dlq inspect",
+            aliases: ["dlq inspect", "queue-cli inspect"],
+            description: "Inspect the paused retry backlog and Dead-Letter Queue capacity.",
+            output: [
+              "paused_backlog: 420,100 messages (valid TTL remaining)",
+              "dlq_status: disabled (ready to enable notifications_dlq)",
+              "recommended_policy: backoff=exponential(1s..32s) jitter=full max_retries=5",
+            ],
+            unlocksClue: {
+              id: "clue-dns-dlq",
+              label: "420k Backlog Ready for Backoff + DLQ Drain",
+              detail:
+                "With exponential backoff (1s–32s), jitter, and max 5 retries, the backlog drains safely.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "w4-enable-backoff-dlq",
+            label: "Enable exponential backoff with jitter, turn on DLQ & drain backlog",
+            commandEquivalent:
+              "queue-cli config set --backoff=exp --jitter=true --max-retries=5 --dlq=on && queue-cli consumer resume --rate=800",
+            impactSummary:
+              "Smoothly drains all 420k messages within 2 minutes without overwhelming the SMS partner.",
+            riskLevel: "low",
+            nextNodeId: "dns-stage-5",
+            metricDelta: {
+              errorRate: -19.5,
+              p99LatencyMs: -1990,
+              uptimeScore: 19.5,
+              revenueAtRiskUsd: -3400,
+              activeConnections: -1400,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 22, composure: 20, communication: 18 },
+            tags: ["exponential-backoff", "jitter-enabled", "dlq-drain"],
+            isOptimal: true,
+            outcomeNote:
+              "Exponential backoff + jitter and DLQ enabled—backlog drained smoothly at 800 msg/s with zero 429 errors!",
+          },
+          {
+            id: "w4-resume-unthrottled",
+            label: "Resume the consumer with the old `0ms` retry config",
+            commandEquivalent: "queue-cli consumer resume --unthrottled",
+            impactSummary:
+              "Immediately triggers the 18,400 req/sec storm and 429 blocks all over again!",
+            riskLevel: "high",
+            nextNodeId: "dns-terminal-degraded",
+            metricDelta: { errorRate: 35, uptimeScore: -35, revenueAtRiskUsd: 9000 },
+            scoreDelta: { diagnostics: 2, mitigation: 0, composure: 4, communication: 4 },
+            tags: ["repeated-storm"],
+            isOptimal: false,
+            outcomeNote:
+              "Resuming without fixing `retry_delay_ms: 0` restarted the exact same thundering herd.",
+          },
+        ],
+      },
+
+      "dns-stage-5": {
+        id: "dns-stage-5",
+        stageIndex: 5,
+        title: "Verify Delivery Rate & Submit RCA",
+        subtitle:
+          "11:14 AM · Backlog drained cleanly and delivery rate is 99.4%. Verify metrics and add a circuit-breaker guardrail.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Delivery Rate",
+            analogy:
+              "The percentage of OTPs and alerts successfully reaching users' phones—should be above 99%.",
+          },
+          {
+            term: "Circuit Breaker",
+            analogy:
+              "An automatic safety switch that slows or pauses retries when an external partner returns too many `429` or `504` errors.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "The notification queue is draining cleanly and delivery rate is back to 99.4%.",
+          stakes:
+            "Verify the live queue stats and lock in a circuit breaker + CI lint rule so `retry_delay_ms: 0` can never ship again.",
+          firstStep:
+            "Run `queue-cli stats --verify` in the terminal, then lock in the circuit breaker and submit the RCA.",
+        },
+        briefing: {
+          en: "Step 5: Verify delivery rate and submit your RCA. Run queue-cli stats --verify to confirm queue depth is normal and delivery rate is above 99 percent, then enable the circuit breaker guardrail and submit the RCA.",
+          hi: "चरण 5: डिलीवरी रेट सत्यापन और RCA। `queue-cli stats --verify` चलाकर पुष्टि करें कि डिलीवरी 99% से ऊपर है और RCA सबमिट करें।",
+          kn: "ಹಂತ 5: ಡೆಲಿವರಿ ದರ ಪರಿಶೀಲನೆ ಮತ್ತು RCA. `queue-cli stats --verify` ರನ್ ಮಾಡಿ 99% ಯಶಸ್ವಿ ಡೆಲಿವರಿ ಖಚಿತಪಡಿಸಿ RCA ಸಲ್ಲಿಸಿ.",
+        },
+        guidedHint:
+          "Run `queue-cli stats --verify`, then pick the option that adds a circuit-breaker guardrail and submits the RCA.",
+        metrics: {
+          errorRate: 0.5,
+          p99LatencyMs: 210,
+          uptimeScore: 99.5,
+          revenueAtRiskUsd: 0,
+          activeConnections: 1200,
+        },
+        logs: [
+          {
+            id: "w5-1",
+            timestamp: "11:14:02.000",
+            service: "notify-worker-8c1a",
+            level: "INFO",
+            message:
+              "queue_depth=180 delivery_success_rate=99.4% partner_429_rate=0.0% dlq_count=412",
+            plain:
+              "Queue depth is back to normal (180), 99.4% of alerts are delivering, and only 412 permanently bad numbers went to the DLQ.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "queue-cli stats --verify",
+            aliases: ["queue-cli stats", "queue stats"],
+            description: "Confirm queue depth, delivery rate, and partner gateway latency.",
+            output: [
+              "queue_depth: 180 messages (healthy)",
+              "delivery_success_rate: 99.4%",
+              "partner_sms_gw_latency_p95: 190ms (0% 429s)",
+              "dlq_isolated: 412 invalid phone numbers (isolated safely)",
+            ],
+            unlocksClue: {
+              id: "clue-dns-verified",
+              label: "Delivery Rate Verified at 99.4%",
+              detail:
+                "Queue depth is down to 180 and SMS partner latency is healthy at 190ms.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "w5-circuit-rca",
+            label: "Enable partner circuit breaker, ban `backoff: none` in CI & submit RCA",
+            commandEquivalent:
+              "queue-cli policy set --circuit-breaker=429:50% && statuspage resolve --rca",
+            impactSummary:
+              "Prevents future zero-delay retry storms automatically and wraps up with a clean RCA.",
+            riskLevel: "low",
+            nextNodeId: "dns-terminal-resolved",
+            metricDelta: { errorRate: -0.4, uptimeScore: 0.45 },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 18, communication: 24 },
+            tags: ["delivery-verified", "circuit-breaker-added", "blameless-rca"],
+            isOptimal: true,
+            outcomeNote:
+              "Circuit breaker policy enabled and incident closed at 99.4% delivery rate.",
+          },
+          {
+            id: "w5-skip-rca",
+            label: "Close the ticket without adding a circuit breaker or CI check",
+            commandEquivalent: "statuspage resolve --skip-guardrail",
+            impactSummary:
+              "Closes faster, but another service could still ship `backoff: none` next month.",
+            riskLevel: "medium",
+            nextNodeId: "dns-terminal-degraded",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 10, mitigation: 10, composure: 12, communication: 8 },
+            tags: ["skipped-guardrail"],
+            isOptimal: false,
+            outcomeNote:
+              "Delivery recovered, though skipping the circuit breaker left future retry storms unguarded.",
+          },
+        ],
+      },
+
+      "dns-terminal-resolved": {
+        id: "dns-terminal-resolved",
+        stageIndex: 5,
+        title: "Fixed — notifications are delivering smoothly",
+        subtitle: "Queue depth normal (180), 99.4% delivery rate, and backoff + DLQ active.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Awesome job! You diagnosed the 94% retry storm, caught retry_delay_ms: 0 in queue.yaml, paused the aggressive consumer, enabled exponential backoff with jitter and a dead-letter queue, and verified 99.4% delivery.",
+          hi: "शानदार काम! आपने जीरो-डिले रीट्राई स्टॉर्म पकड़ा, एक्सपोनेंशियल बैकऑफ़ व जिटर लागू किया और 99.4% डिलीवरी बहाल की।",
+          kn: "ಅದ್ಭುತ ಕೆಲಸ! ನೀವು ಜೀರೋ-ಡಿಲೇ ರೀಟ್ರೈ ಚಂಡಮಾರುತವನ್ನು ಕಂಡುಹಿಡಿದು ಬ್ಯಾಕ್‌ಆಫ್ ಮತ್ತು DLQ ಮೂಲಕ 99.4% ಡೆಲಿವರಿ ಮರಳಿಸಿದ್ದೀರಿ.",
+        },
+        guidedHint: "Open your scorecard to read the review and copy your lab report.",
+        metrics: {
+          errorRate: 0.1,
+          p99LatencyMs: 190,
+          uptimeScore: 99.95,
+          revenueAtRiskUsd: 0,
+          activeConnections: 1200,
+        },
+        logs: [
+          {
+            id: "w-end-ok",
+            timestamp: "11:15:00.000",
+            service: "incident-commander",
+            level: "INFO",
+            message:
+              "INC-DNS-522 RESOLVED — Backoff + jitter active, DLQ enabled, 99.4% delivery rate.",
+            plain:
+              "The incident is closed: OTPs and push alerts are delivering normally with safe retry limits.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "RESOLVED",
+          headline: "Retry storm stopped with zero lost OTPs",
+          summary:
+            "You traced the 18.4k req/sec storm to `retry_delay_ms: 0`, paused the retry consumer, added exponential backoff + jitter + DLQ, and verified delivery.",
+          postmortemKeyTakeaway:
+            "Never retry external webhooks with zero delay—always use exponential backoff, random jitter, a Dead-Letter Queue, and circuit breakers.",
+        },
+      },
+
+      "dns-terminal-degraded": {
+        id: "dns-terminal-degraded",
+        stageIndex: 5,
+        title: "Fixed, with avoidable message delays or drops",
+        subtitle: "Scaling workers, purging the queue, or skipping backoff prolonged user impact.",
+        timeBudgetSec: 0,
+        briefing: {
+          en: "Notifications recovered after intervention, though scaling workers, purging the queue, or resuming without backoff caused avoidable disruption. Open your scorecard to review each step.",
+          hi: "नोटिफ़िकेशन सेवा बहाल हो गई है, लेकिन गलत कदम के कारण कुछ संदेशों में देरी या नुकसान हुआ। स्कोरकार्ड देखें।",
+          kn: "ನೋಟಿಫಿಕೇಶನ್ ಸೇವೆ ಮರಳಿದೆ, ಆದರೆ ತಪ್ಪು ಹಂತದಿಂದ ಕೆಲವು ಸಂದೇಶಗಳಿಗೆ ತೊಂದರೆಯಾಯಿತು.",
+        },
+        guidedHint: "Open your scorecard to see why pausing + backoff with jitter works cleanly.",
+        metrics: {
+          errorRate: 4.8,
+          p99LatencyMs: 920,
+          uptimeScore: 90.0,
+          revenueAtRiskUsd: 2600,
+          activeConnections: 2400,
+        },
+        logs: [
+          {
+            id: "w-end-deg",
+            timestamp: "11:16:00.000",
+            service: "incident-commander",
+            level: "WARN",
+            message:
+              "INC-DNS-522 CONTAINED (DEGRADED) — avoidable 429 throttling or queue drop logged.",
+            plain:
+              "Fixed, though an earlier step caused extra partner throttling or dropped alerts.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [],
+        choices: [],
+        terminalNode: {
+          status: "DEGRADED",
+          headline: "Restored, after avoidable retry amplification",
+          summary:
+            "Scaling retrying workers or resuming without exponential backoff and jitter prolonged the partner gateway overload.",
+          postmortemKeyTakeaway:
+            "Pause runaway retry consumers before fixing backoff config, and never purge a live OTP queue.",
+        },
+      },
+    },
+  },
 };
 
 export const SCENARIO_LIST: ScenarioDefinition[] = Object.values(SCENARIOS);
