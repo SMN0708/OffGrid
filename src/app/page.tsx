@@ -5,8 +5,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Compass, Flame, Trophy } from "lucide-react";
 import {
+  getScenariosForMode,
+  GUIDED_SCENARIOS,
   LANGUAGE_META,
-  SCENARIO_LIST,
   type LanguageCode,
   type SimulationMode,
 } from "@/data/scenarios";
@@ -53,15 +54,31 @@ export default function LandingPage() {
   const router = useRouter();
   const [selectedMode, setSelectedMode] = useState<SimulationMode>("guided");
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>(
-    SCENARIO_LIST[0].id
+    GUIDED_SCENARIOS[0].id
   );
   const [language, setLanguage] = useState<LanguageCode>("en");
   const [candidateName, setCandidateName] = useState<string>("");
 
+  const activeScenarios = getScenariosForMode(selectedMode);
+
+  const handleModeChange = (nextMode: SimulationMode) => {
+    setSelectedMode(nextMode);
+    const nextList = getScenariosForMode(nextMode);
+    if (!nextList.some((sc) => sc.id === selectedScenarioId)) {
+      setSelectedScenarioId(nextList[0].id);
+    }
+  };
+
   const handleLaunch = (overrideMode?: SimulationMode) => {
     const modeToUse = overrideMode ?? selectedMode;
+    const modeScenarios = getScenariosForMode(modeToUse);
+    const scenarioToUse = modeScenarios.some(
+      (sc) => sc.id === selectedScenarioId
+    )
+      ? selectedScenarioId
+      : modeScenarios[0].id;
     const params = new URLSearchParams({
-      scenario: selectedScenarioId,
+      scenario: scenarioToUse,
       mode: modeToUse,
       lang: language,
     });
@@ -136,9 +153,51 @@ export default function LandingPage() {
             </div>
 
             <div>
-              <span className="block text-sm font-semibold mb-2">Scenario</span>
+              <div
+                role="tablist"
+                aria-label="Practice mode"
+                className="mb-4 grid grid-cols-2 gap-1 rounded-full bg-[#F3EEFF] p-1 border border-[#24112B]/10"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedMode === "guided"}
+                  onClick={() => handleModeChange("guided")}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold transition ${
+                    selectedMode === "guided"
+                      ? "bg-[#24112B] text-white shadow-sm"
+                      : "text-[#24112B]/70 hover:text-[#24112B]"
+                  }`}
+                >
+                  <Compass className="h-3.5 w-3.5" />
+                  Guided Practice
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedMode === "crisis"}
+                  onClick={() => handleModeChange("crisis")}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold transition ${
+                    selectedMode === "crisis"
+                      ? "bg-[#FF5A36] text-white shadow-sm"
+                      : "text-[#24112B]/70 hover:text-[#24112B]"
+                  }`}
+                >
+                  <Flame className="h-3.5 w-3.5" />
+                  Live Crisis
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-sm font-semibold">Scenario</span>
+                <span className="text-xs font-medium text-[#24112B]/55">
+                  {selectedMode === "crisis"
+                    ? "5 production crisis labs"
+                    : "5 guided beginner labs"}
+                </span>
+              </div>
               <div className="space-y-2">
-                {SCENARIO_LIST.map((sc) => {
+                {activeScenarios.map((sc) => {
                   const active = sc.id === selectedScenarioId;
                   const hard = sc.difficulty === "P0 Catastrophic";
                   return (
@@ -201,9 +260,15 @@ export default function LandingPage() {
             <button
               type="button"
               onClick={() => handleLaunch()}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#24112B] px-6 py-3.5 text-sm font-bold text-white hover:bg-[#3a1c45] transition"
+              className={`w-full inline-flex items-center justify-center gap-2 rounded-full px-6 py-3.5 text-sm font-bold text-white transition ${
+                selectedMode === "crisis"
+                  ? "bg-[#FF5A36] hover:bg-[#e54b28]"
+                  : "bg-[#24112B] hover:bg-[#3a1c45]"
+              }`}
             >
-              {selectedMode === "crisis" ? "Start live crisis" : "Start guided practice"}
+              {selectedMode === "crisis"
+                ? "Launch live crisis"
+                : "Start guided practice"}
               <ArrowRight className="h-4 w-4" />
             </button>
           </div>
@@ -225,9 +290,12 @@ export default function LandingPage() {
                   key={m.id}
                   role="button"
                   tabIndex={0}
-                  onClick={() => setSelectedMode(m.id)}
+                  onClick={() => handleModeChange(m.id)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") setSelectedMode(m.id);
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleModeChange(m.id);
+                    }
                   }}
                   className={`cursor-pointer rounded-3xl bg-white p-6 transition shadow-[0_6px_24px_-10px_rgba(36,17,43,0.15)] border-2 ${
                     active ? "border-[#24112B]" : "border-transparent"
