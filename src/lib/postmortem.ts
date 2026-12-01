@@ -4,6 +4,7 @@ import type {
   ReplayPayload,
 } from "@/lib/replay";
 import { computeRunScore, type PillarBreakdowns } from "@/lib/scoring";
+import { classifyStateDeltaType, type TrajectoryNode } from "@/lib/trajectory";
 import { ROOT_CAUSES } from "@/data/realWorld";
 
 export interface PostmortemImpactSummary {
@@ -37,6 +38,38 @@ export function deriveTimeline(replay: ReplayPayload): IncidentTimelineEvent[] {
     p95LatencyAfter: Math.round(d.metricsAfter.p99LatencyMs * 0.85),
     summary: d.outcomeNote,
   }));
+}
+
+export function deriveTrajectoryNodes(replay: ReplayPayload): TrajectoryNode[] {
+  if (replay.trajectoryHistory && replay.trajectoryHistory.length > 0) {
+    return replay.trajectoryHistory;
+  }
+  const timeline = deriveTimeline(replay);
+  return timeline.map((ev, idx) => {
+    const prev = idx > 0 ? timeline[idx - 1] : null;
+    const prevP95 = prev ? prev.p95LatencyAfter : ev.p95LatencyAfter;
+    const prevErr = prev ? prev.errorRateAfter : ev.errorRateAfter;
+    return {
+      stepNumber: idx + 1,
+      command: ev.command,
+      hypothesis: ev.hypothesis,
+      accuracyPct: ev.predictionMatched ? 95 : 28,
+      p95Ms: ev.p95LatencyAfter,
+      prevP95Ms: prevP95,
+      errorRatePct: ev.errorRateAfter,
+      prevErrorRatePct: prevErr,
+      stateDeltaType: classifyStateDeltaType(
+        prevP95,
+        ev.p95LatencyAfter,
+        prevErr,
+        ev.errorRateAfter,
+        ev.actionKind
+      ),
+      evaluationReason: ev.summary,
+      inferenceSource: "deterministic-fallback",
+      elapsedSec: ev.elapsedSec,
+    };
+  });
 }
 
 export function deriveBreakdowns(replay: ReplayPayload): PillarBreakdowns {

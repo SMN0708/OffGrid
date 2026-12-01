@@ -6,6 +6,9 @@ import type {
   SimulationMode,
 } from "@/data/scenarios";
 import type { PillarBreakdowns, RunTelemetry } from "@/lib/scoring";
+import type { TrajectoryNode } from "@/lib/trajectory";
+
+export type { TrajectoryNode };
 
 export interface GeminiDecisionReview {
   nodeTitle: string;
@@ -75,6 +78,7 @@ export interface ReplayPayload {
   telemetry?: RunTelemetry;
   breakdowns?: PillarBreakdowns;
   timeline?: IncidentTimelineEvent[];
+  trajectoryHistory?: TrajectoryNode[];
   rootCauseAnswer?: string;
   postmortemCoaching?: PostmortemCoaching;
   evaluation: EvaluationResult;
@@ -338,6 +342,83 @@ export const SAMPLE_REPLAY_PAYLOAD: ReplayPayload = {
       errorRateAfter: 0.2,
       p95LatencyAfter: 195,
       summary: "Locked down O(N) KEYS via Redis ACL and verified healthy SLA baseline.",
+    },
+  ],
+  trajectoryHistory: [
+    {
+      stepNumber: 1,
+      command: "kubectl get pods",
+      hypothesis: "Cache / Upstream bottleneck (pods healthy)",
+      accuracyPct: 96,
+      p95Ms: 3980,
+      prevP95Ms: 3980,
+      errorRatePct: 38.4,
+      prevErrorRatePct: 38.4,
+      stateDeltaType: "diagnostic",
+      modelConfidence: 0.93,
+      evaluationReason: "Confirmed pods healthy with 0 restarts; isolated upstream saturation.",
+      inferenceSource: "hf-lora",
+      elapsedSec: 18,
+    },
+    {
+      stepNumber: 2,
+      command: "redis-cli slowlog get 5",
+      hypothesis: "Cache / Upstream bottleneck (pods healthy)",
+      accuracyPct: 98,
+      p95Ms: 3960,
+      prevP95Ms: 3980,
+      errorRatePct: 38.4,
+      prevErrorRatePct: 38.4,
+      stateDeltaType: "diagnostic",
+      modelConfidence: 0.95,
+      evaluationReason: "Captured O(N) KEYS idemp:upi:* blocking single-threaded Redis.",
+      inferenceSource: "hf-lora",
+      elapsedSec: 34,
+    },
+    {
+      stepNumber: 3,
+      command: "kubectl rollout undo deployment/checkout-api --to-revision=41",
+      hypothesis: "Immediate queue drain & latency drop",
+      accuracyPct: 97,
+      p95Ms: 1410,
+      prevP95Ms: 3960,
+      errorRatePct: 16.4,
+      prevErrorRatePct: 38.4,
+      stateDeltaType: "recovery",
+      modelConfidence: 0.96,
+      evaluationReason: "Rollback removed KEYS storm; latency dropped -2,550ms.",
+      inferenceSource: "hf-lora",
+      elapsedSec: 52,
+    },
+    {
+      stepNumber: 4,
+      command: "envoyctl apply --retry-budget=15% --retry-after-jitter=2s-8s",
+      hypothesis: "Immediate queue drain & latency drop",
+      accuracyPct: 95,
+      p95Ms: 240,
+      prevP95Ms: 1410,
+      errorRatePct: 2.2,
+      prevErrorRatePct: 16.4,
+      stateDeltaType: "recovery",
+      modelConfidence: 0.94,
+      evaluationReason: "Retry jitter flattened amplification; p95 dropped -1,170ms.",
+      inferenceSource: "hf-lora",
+      elapsedSec: 118,
+    },
+    {
+      stepNumber: 5,
+      command: "redis-cli ACL SETUSER app -keys +exists && statuspage resolve --rca",
+      hypothesis: "Immediate queue drain & latency drop",
+      accuracyPct: 99,
+      p95Ms: 195,
+      prevP95Ms: 240,
+      errorRatePct: 0.2,
+      prevErrorRatePct: 2.2,
+      stateDeltaType: "recovery",
+      modelConfidence: 0.97,
+      evaluationReason: "Redis ACL guardrail locked in healthy baseline (195ms p95).",
+      inferenceSource: "hf-lora",
+      elapsedSec: 164,
     },
   ],
   postmortemCoaching: {

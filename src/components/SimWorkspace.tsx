@@ -35,6 +35,12 @@ import {
   type PostmortemCoaching,
   type ReplayPayload,
 } from "@/lib/replay";
+import {
+  classifyStateDeltaType,
+  type TerminalExecuteResponse,
+  type TrajectoryNode,
+} from "@/lib/trajectory";
+import TrajectoryNodeGraph from "@/components/TrajectoryNodeGraph";
 import { computeRunScore, type RunTelemetry } from "@/lib/scoring";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
 import {
@@ -143,6 +149,8 @@ export default function SimWorkspace() {
   });
   const [estimatedRevenueImpactUsd, setEstimatedRevenueImpactUsd] = useState<number>(0);
   const [timelineEvents, setTimelineEvents] = useState<IncidentTimelineEvent[]>([]);
+  const [trajectoryHistory, setTrajectoryHistory] = useState<TrajectoryNode[]>([]);
+  const [executingStep, setExecutingStep] = useState(false);
   const [submittedRootCause, setSubmittedRootCause] = useState<string>("");
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
@@ -608,18 +616,33 @@ export default function SimWorkspace() {
     });
   };
 
-  const handleExecuteLockedPrediction = () => {
-    if (!pendingAction || !selectedPrediction || isTerminal) return;
+  const handleExecuteLockedPrediction = async () => {
+    if (!pendingAction || !selectedPrediction || isTerminal || executingStep) return;
+    setExecutingStep(true);
 
     const rawInput =
       pendingAction.kind === "patch"
         ? pendingAction.submission.code
         : pendingAction.rawInput;
+    const recordedCmd =
+      pendingAction.kind === "patch"
+        ? `apply-patch ${pendingAction.submission.filename}`
+        : pendingAction.rawInput.trim();
     const actionLabel =
       pendingAction.kind === "patch"
         ? `Patch ${pendingAction.submission.filename}`
         : pendingAction.label;
 
+    const chosenChoiceObj = activePredictionSet?.choices.find(
+      (c) => c.id === selectedPrediction
+    );
+    const expectedChoiceObj = activePredictionSet?.choices.find(
+      (c) => c.id === activePredictionSet.expectedChoiceId
+    );
+    const chosenLabel = chosenChoiceObj?.label ?? selectedPrediction;
+    const chosenPlainLabel = chosenChoiceObj?.plainLabel ?? chosenLabel;
+
+    // 1. Run local deterministic prediction evaluation
     const evalResult = evaluateAction(predState, rawInput, selectedPrediction, {
       isConfigPatch: pendingAction.kind === "patch",
       isValidConfigPatch:
@@ -629,15 +652,80 @@ export default function SimWorkspace() {
       label: actionLabel.replace(/^\$\s*/, "").slice(0, 14),
     });
 
-    setPredState(evalResult.nextState);
-    setLastEvalSummary(evalResult.summary);
-    setLastEvalPlainSummary(evalResult.plainSummary);
+    // 2. Call /api/terminal/execute with full prior trajectoryHistory (Step 1 -> Step N-1)
+    let modelResult: TerminalExecuteResponse | null = null;
+    try {
+      const apiRes = await fetch("/api/terminal/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenarioId: scenario.id,
+          scenarioCode: scenario.code,
+          scenarioTitle: scenario.title,
+          incidentContext: `${currentNode.title}: ${currentNode.subtitle}`,
+          bottleneckNode: predState.bottleneckNode,
+          trajectoryHistory,
+          p95_ms: predState.p95Latency,
+          error_rate_pct: predState.errorRate,
+          active_connections: predState.activeConnections,
+          cli_command: recordedCmd,
+          user_hypothesis: chosenLabel,
+          expected_hypothesis: expectedChoiceObj?.label,
+          is_config_patch: pendingAction.kind === "patch",
+          is_valid_config_patch:
+            pendingAction.kind === "patch" ? pendingAction.submission.passed : undefined,
+          is_invalid_config_patch:
+            pendingAction.kind === "patch" ? !pendingAction.submission.passed : undefined,
+        }),
+      });
+      if (apiRes.ok) {
+        modelResult = (await apiRes.json()) as TerminalExecuteResponse;
+      }
+    } catch {
+      // Fallback gracefully to local evalResult
+    }
 
-    const chosenChoiceObj = activePredictionSet?.choices.find(
-      (c) => c.id === selectedPrediction
+    const nextP95Ms = modelResult?.next_p95_ms ?? evalResult.nextState.p95Latency;
+    const nextErrorRatePct =
+      modelResult?.next_error_rate_pct ?? evalResult.nextState.errorRate;
+    const stateDeltaType =
+      modelResult?.state_delta_type ??
+      classifyStateDeltaType(
+        predState.p95Latency,
+        nextP95Ms,
+        predState.errorRate,
+        nextErrorRatePct,
+        evalResult.actionKind
+      );
+    const accuracyPct =
+      typeof modelResult?.accuracy_pct === "number"
+        ? modelResult.accuracy_pct
+        : evalResult.predictionMatched
+        ? 95
+        : 28;
+    const modelConfidence = modelResult?.model_confidence ?? 0.9;
+    const evalReason = modelResult?.evaluation_reason ?? evalResult.summary;
+
+    // Sync model-computed p95 & errorRate into PredictionEngineState & TelemetryCurve history
+    const syncedHistory = evalResult.nextState.telemetryHistory.map((pt, idx, arr) =>
+      idx === arr.length - 1
+        ? {
+            ...pt,
+            actualLatencyMs: nextP95Ms,
+            actualErrorRate: nextErrorRatePct,
+          }
+        : pt
     );
-    const chosenLabel = chosenChoiceObj?.label ?? selectedPrediction;
-    const chosenPlainLabel = chosenChoiceObj?.plainLabel ?? chosenLabel;
+    const syncedNextState: PredictionEngineState = {
+      ...evalResult.nextState,
+      p95Latency: nextP95Ms,
+      errorRate: nextErrorRatePct,
+      telemetryHistory: syncedHistory,
+    };
+
+    setPredState(syncedNextState);
+    setLastEvalSummary(evalReason);
+    setLastEvalPlainSummary(evalResult.plainSummary);
 
     // Record real mistake telemetry (wrong predictions & destructive/wrong-target actions)
     if (!evalResult.predictionMatched) {
@@ -660,25 +748,45 @@ export default function SimWorkspace() {
         : undefined;
     if (
       evalResult.actionKind === "destructive" ||
+      stateDeltaType === "cascade" ||
       (chosenChoice && !chosenChoice.isOptimal)
     ) {
       setDestructiveActionsCount((c) => c + 1);
     }
 
+    const modelBadge =
+      modelResult && modelResult.source !== "deterministic-fallback"
+        ? ` · ${modelResult.model_id} (${Math.round(modelConfidence * 100)}% conf)`
+        : ` · ${accuracyPct}% acc`;
+
     const calibrationTag = evalResult.predictionMatched
-      ? `[CALIBRATION +15 pts] Hypothesis matched: "${chosenLabel}".`
-      : `[CALIBRATION] Hypothesized "${chosenLabel}" — actual: "${evalResult.actualOutcomeLabel}".`;
+      ? `[CALIBRATION +15 pts${modelBadge}] ${evalReason}`
+      : `[CALIBRATION${modelBadge}] Hypothesized "${chosenLabel}" — ${evalReason}`;
     const plainCalibrationTag = evalResult.predictionMatched
       ? `[CALIBRATION +15 pts] Spot on: "${chosenPlainLabel}". ${evalResult.plainSummary}`
       : `[CALIBRATION] You guessed "${chosenPlainLabel}", but actually: "${evalResult.actualOutcomePlainLabel}". ${evalResult.plainSummary}`;
 
     const ts = new Date().toTimeString().slice(0, 8);
 
+    // Append structured causal lineage node to trajectoryHistory
+    const newTrajectoryNode: TrajectoryNode = {
+      stepNumber: trajectoryHistory.length + 1,
+      command: recordedCmd,
+      hypothesis: chosenLabel,
+      accuracyPct,
+      p95Ms: nextP95Ms,
+      prevP95Ms: predState.p95Latency,
+      errorRatePct: nextErrorRatePct,
+      prevErrorRatePct: predState.errorRate,
+      stateDeltaType,
+      modelConfidence,
+      evaluationReason: evalReason,
+      inferenceSource: modelResult?.source ?? "deterministic-fallback",
+      elapsedSec,
+    };
+    setTrajectoryHistory((prev) => [...prev, newTrajectoryNode]);
+
     // Record chronological timeline event for the dynamic SRE postmortem
-    const recordedCmd =
-      pendingAction.kind === "patch"
-        ? `apply-patch ${pendingAction.submission.filename}`
-        : pendingAction.rawInput.trim();
     setTimelineEvents((prev) => [
       ...prev,
       {
@@ -690,9 +798,9 @@ export default function SimWorkspace() {
         hypothesis: chosenLabel,
         actualOutcome: evalResult.actualOutcomeLabel,
         predictionMatched: evalResult.predictionMatched,
-        errorRateAfter: evalResult.nextState.errorRate,
-        p95LatencyAfter: evalResult.nextState.p95Latency,
-        summary: evalResult.summary,
+        errorRateAfter: nextErrorRatePct,
+        p95LatencyAfter: nextP95Ms,
+        summary: evalReason,
       },
     ]);
 
@@ -723,9 +831,9 @@ export default function SimWorkspace() {
           ...base,
           metrics: {
             ...base.metrics,
-            errorRate: evalResult.nextState.errorRate,
-            p99LatencyMs: Math.round(evalResult.nextState.p95Latency * 1.15),
-            activeConnections: evalResult.nextState.activeConnections,
+            errorRate: nextErrorRatePct,
+            p99LatencyMs: Math.round(nextP95Ms * 1.15),
+            activeConnections: syncedNextState.activeConnections,
           },
           logs: [...evalResult.injectedLogs, ...base.logs],
           terminalLines: [
@@ -755,22 +863,26 @@ export default function SimWorkspace() {
             })
           : nextSession;
 
-        // If scenario command table didn't recognize it, run state-aware CLI command-family parser
+        // If scenario command table didn't recognize it, prefer model stdout or state-aware CLI parser
         const lastLine = finalSession.terminalLines[finalSession.terminalLines.length - 1];
         if (
           !triggeredChoiceId &&
           lastLine?.type === "error" &&
           lastLine.text.includes("command not recognized")
         ) {
-          const dynamic = formatDynamicCliOutput(evalResult.nextState, pendingAction.rawInput);
+          const dynamic = formatDynamicCliOutput(syncedNextState, pendingAction.rawInput);
+          const resolvedStdout =
+            modelResult?.stdout && modelResult.stdout.trim()
+              ? modelResult.stdout
+              : dynamic.output;
           finalSession = {
             ...finalSession,
             terminalLines: [
               ...finalSession.terminalLines.slice(0, -1),
               {
                 id: `dyn-${Date.now()}`,
-                type: dynamic.recognized ? "output" : "error",
-                text: dynamic.output,
+                type: dynamic.recognized || Boolean(modelResult?.stdout) ? "output" : "error",
+                text: resolvedStdout,
                 timestamp: ts,
               },
             ],
@@ -824,9 +936,9 @@ export default function SimWorkspace() {
             ? finalSession.metrics
             : {
                 ...finalSession.metrics,
-                errorRate: evalResult.nextState.errorRate,
-                p99LatencyMs: Math.round(evalResult.nextState.p95Latency * 1.12),
-                activeConnections: evalResult.nextState.activeConnections,
+                errorRate: nextErrorRatePct,
+                p99LatencyMs: Math.round(nextP95Ms * 1.12),
+                activeConnections: syncedNextState.activeConnections,
               },
           logs: [...evalResult.injectedLogs, ...finalSession.logs],
           terminalLines: [
@@ -875,9 +987,9 @@ export default function SimWorkspace() {
           ...session,
           metrics: {
             ...session.metrics,
-            errorRate: evalResult.nextState.errorRate,
-            p99LatencyMs: Math.round(evalResult.nextState.p95Latency * 1.15),
-            activeConnections: evalResult.nextState.activeConnections,
+            errorRate: nextErrorRatePct,
+            p99LatencyMs: Math.round(nextP95Ms * 1.15),
+            activeConnections: syncedNextState.activeConnections,
           },
           logs: [...evalResult.injectedLogs, ...session.logs],
           terminalLines: [
@@ -919,9 +1031,12 @@ export default function SimWorkspace() {
 
     setPendingAction(null);
     setSelectedPrediction(null);
+    setExecutingStep(false);
     inputRef.current?.focus();
   };
-  executeLockedRef.current = handleExecuteLockedPrediction;
+  executeLockedRef.current = () => {
+    void handleExecuteLockedPrediction();
+  };
 
   const handleCheckMentalModel = async () => {
     if (!currentNode.explainBack || explainChecking) return;
@@ -984,6 +1099,8 @@ export default function SimWorkspace() {
     );
     setEstimatedRevenueImpactUsd(0);
     setTimelineEvents([]);
+    setTrajectoryHistory([]);
+    setExecutingStep(false);
     setSubmittedRootCause("");
     setPendingAction(null);
     setSelectedPrediction(null);
@@ -1130,6 +1247,7 @@ export default function SimWorkspace() {
         telemetry: runTelemetry,
         breakdowns: computed.breakdowns,
         timeline: timelineEvents,
+        trajectoryHistory,
         rootCauseAnswer,
         postmortemCoaching,
         evaluation: {
@@ -1141,8 +1259,12 @@ export default function SimWorkspace() {
 
       saveReplayLocally(payload);
       const urlPayload: ReplayPayload =
-        timelineEvents.length > 14
-          ? { ...payload, timeline: timelineEvents.slice(-14) }
+        timelineEvents.length > 14 || trajectoryHistory.length > 14
+          ? {
+              ...payload,
+              timeline: timelineEvents.slice(-14),
+              trajectoryHistory: trajectoryHistory.slice(-14),
+            }
           : payload;
       const encoded = encodeReplayPayload(urlPayload);
       router.push(`/replay?data=${encoded}`);
@@ -1465,6 +1587,13 @@ export default function SimWorkspace() {
             </div>
           </div>
 
+          {/* Multi-Step Causal Trajectory Node Graph */}
+          <TrajectoryNodeGraph
+            nodes={trajectoryHistory}
+            variant="terminal"
+            className="shrink-0"
+          />
+
           <div
             onClick={() => inputRef.current?.focus()}
             className="terminal-scroll flex-1 min-h-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-5 cursor-text"
@@ -1546,14 +1675,20 @@ export default function SimWorkspace() {
               </div>
               <button
                 type="button"
-                disabled={!selectedPrediction}
+                disabled={!selectedPrediction || executingStep}
                 onClick={handleExecuteLockedPrediction}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-emerald-500 px-4 py-2 text-xs font-bold text-black hover:bg-emerald-400 disabled:opacity-40 transition"
               >
-                <span>Lock Prediction &amp; Execute</span>
-                <kbd className="rounded bg-black/15 px-1.5 py-0.5 font-mono text-[10px] font-bold">
-                  Enter
-                </kbd>
+                <span>
+                  {executingStep
+                    ? "Evaluating causal trajectory..."
+                    : "Lock Prediction & Execute"}
+                </span>
+                {!executingStep && (
+                  <kbd className="rounded bg-black/15 px-1.5 py-0.5 font-mono text-[10px] font-bold">
+                    Enter
+                  </kbd>
+                )}
               </button>
             </div>
           )}

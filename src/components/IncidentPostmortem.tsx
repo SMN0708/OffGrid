@@ -26,8 +26,10 @@ import {
   deriveBreakdowns,
   deriveImpactSummary,
   deriveTimeline,
+  deriveTrajectoryNodes,
   formatDuration,
 } from "@/lib/postmortem";
+import TrajectoryNodeGraph from "@/components/TrajectoryNodeGraph";
 import { ROOT_CAUSES } from "@/data/realWorld";
 
 interface IncidentPostmortemProps {
@@ -44,6 +46,7 @@ export default function IncidentPostmortem({ replay }: IncidentPostmortemProps) 
 
   const impact = useMemo(() => deriveImpactSummary(replay), [replay]);
   const timeline = useMemo(() => deriveTimeline(replay), [replay]);
+  const trajectoryNodes = useMemo(() => deriveTrajectoryNodes(replay), [replay]);
   const breakdowns = useMemo(() => deriveBreakdowns(replay), [replay]);
 
   const verifiedRootCause =
@@ -379,16 +382,18 @@ export default function IncidentPostmortem({ replay }: IncidentPostmortemProps) 
         </p>
       </div>
 
-      {/* 3. Chronological Incident Timeline */}
+      {/* 3. Chronological Incident Timeline & Multi-Step Causal Trajectory Graph */}
       <div className="space-y-3">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h3 className="text-sm font-extrabold uppercase tracking-wide text-[#24112B]/80">
-            3. Chronological Incident Timeline
+            3. Chronological Incident Timeline &amp; Causal Trajectory
           </h3>
           <span className="font-mono text-[11px] text-[#24112B]/60">
             {timeline.length} executed command{timeline.length === 1 ? "" : "s"} / action{timeline.length === 1 ? "" : "s"}
           </span>
         </div>
+
+        <TrajectoryNodeGraph nodes={trajectoryNodes} variant="postmortem" />
 
         <div className="overflow-x-auto rounded-2xl border border-[#24112B]/10">
           <table className="w-full text-left border-collapse text-xs">
