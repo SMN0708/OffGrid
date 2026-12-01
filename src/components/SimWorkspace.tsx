@@ -77,6 +77,8 @@ export default function SimWorkspace() {
   const scenario = SCENARIOS[session.scenarioId] ?? SCENARIOS["pay-409"];
   const currentNode = scenario.nodes[session.currentNodeId];
   const isTerminal = Boolean(currentNode.terminalNode);
+  const totalSteps = scenario.totalSteps ?? 5;
+  const stepConcepts = currentNode.concepts ?? scenario.concepts;
 
   // Auto-scroll terminal on new lines
   useEffect(() => {
@@ -154,11 +156,14 @@ export default function SimWorkspace() {
     });
   };
 
-  // Auto-announce new stage briefing if unmuted (except initial load unless user clicks or transitions)
+  // Auto-announce new stage briefing if unmuted & show updated step concepts in Guided Mode
   const prevNodeRef = useRef<string>(currentNode.id);
   useEffect(() => {
     if (prevNodeRef.current !== currentNode.id) {
       prevNodeRef.current = currentNode.id;
+      if (session.mode === "guided" && !isTerminal && currentNode.concepts?.length) {
+        setConceptsOpen(true);
+      }
       if (!voiceMuted) {
         playBriefing();
       }
@@ -388,7 +393,6 @@ export default function SimWorkspace() {
   const rowsToShow = session.mode === "guided" ? commandRows : crisisRows;
 
   const card = "rounded-3xl bg-white shadow-[0_6px_24px_-12px_rgba(36,17,43,0.18)]";
-  const label = "text-xs font-bold uppercase tracking-wide text-[#24112B]/50";
 
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#F6F5F9] text-[#24112B] font-sans lg:overflow-hidden">
@@ -639,7 +643,7 @@ export default function SimWorkspace() {
 
         {/* Action rail */}
         <section className="min-h-0 flex flex-col gap-4 lg:overflow-y-auto">
-          {session.mode === "guided" && scenario.concepts && (
+          {session.mode === "guided" && !isTerminal && stepConcepts && stepConcepts.length > 0 && (
             <div className={`${card} p-4`}>
               <button
                 type="button"
@@ -648,7 +652,9 @@ export default function SimWorkspace() {
               >
                 <span className="text-sm font-extrabold">
                   Quick Concepts{" "}
-                  <span className="font-medium text-[#24112B]/50">(1 min read)</span>
+                  <span className="font-medium text-[#24112B]/50">
+                    (Step {currentNode.stageIndex} · 1 min read)
+                  </span>
                 </span>
                 <span className="rounded-full bg-[#F3EEFF] px-2.5 py-0.5 text-[11px] font-bold">
                   {conceptsOpen ? "Hide" : "Show"}
@@ -656,7 +662,7 @@ export default function SimWorkspace() {
               </button>
               {conceptsOpen && (
                 <div className="mt-3 space-y-2">
-                  {scenario.concepts.map((c) => (
+                  {stepConcepts.map((c) => (
                     <div key={c.term} className="rounded-2xl bg-[#F3EEFF]/70 px-3 py-2">
                       <div className="text-xs font-bold">{c.term}</div>
                       <div className="text-xs leading-5 text-[#24112B]/75">{c.analogy}</div>
@@ -682,9 +688,14 @@ export default function SimWorkspace() {
                 </p>
               )}
             </div>
-          )}<div className={`${card} p-5 space-y-3`}>
+          )}
+          <div className={`${card} p-5 space-y-3`}>
             <div className="flex items-center justify-between">
-              <span className={label}>Step {currentNode.stageIndex}</span>
+              <span className="rounded-full bg-[#F3EEFF] px-3 py-1 text-xs font-bold text-[#24112B]">
+                {isTerminal
+                  ? "Lab Complete"
+                  : `Step ${currentNode.stageIndex} of ${totalSteps}`}
+              </span>
               <button
                 type="button"
                 onClick={() => {

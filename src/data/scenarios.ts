@@ -59,6 +59,11 @@ export interface TerminalResolution {
   postmortemKeyTakeaway: string;
 }
 
+export interface ConceptItem {
+  term: string;
+  analogy: string;
+}
+
 export interface ScenarioNode {
   id: string;
   stageIndex: number;
@@ -67,6 +72,7 @@ export interface ScenarioNode {
   timeBudgetSec: number;
   briefing: Record<LanguageCode, string>;
   guidedHint: string;
+  concepts?: ConceptItem[];
   logs: LogEntry[];
   metrics: MetricSnapshot;
   availableCommands: TerminalCommandDef[];
@@ -75,6 +81,8 @@ export interface ScenarioNode {
   plainBrief?: { situation: string; stakes: string; firstStep: string };
 }
 
+export type ScenarioStep = ScenarioNode;
+
 export interface ScenarioDefinition {
   id: string;
   code: string;
@@ -82,8 +90,9 @@ export interface ScenarioDefinition {
   companyContext: string;
   difficulty: "P1 Critical" | "P0 Catastrophic";
   estimatedMinutes: number;
+  totalSteps: number;
   stack: string[];
-  concepts?: { term: string; analogy: string }[];
+  concepts?: ConceptItem[];
   startNodeId: string;
   nodes: Record<string, ScenarioNode>;
 }
@@ -175,33 +184,67 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
     title: "Peak-Hour UPI Payment Slowdown",
     companyContext: "FinPulse Payments — Bengaluru servers",
     difficulty: "P0 Catastrophic",
-    estimatedMinutes: 5,
-    stack: ["Kubernetes", "Redis Cluster", "PostgreSQL", "Go Checkout API", "Envoy"],
+    estimatedMinutes: 6,
+    totalSteps: 5,
+    stack: ["Kubernetes", "Redis Cache", "PostgreSQL", "Go Checkout API", "Envoy"],
     concepts: [
-      { term: "Redis Cache", analogy: "A fast temporary notepad. Before charging someone, checkout asks it: 'did we already process this payment?' so nobody is charged twice." },
-      { term: "Connection Pool", analogy: "Imagine 500 checkout lanes. When all 500 are busy, new payments wait in line until they time out." },
-      { term: "Pods", analogy: "Individual copies of our payment server. We run several so the traffic is shared between them." },
+      {
+        term: "Pod",
+        analogy:
+          "An individual copy of our payment server. Running multiple pods shares the load.",
+      },
+      {
+        term: "Redis Cache",
+        analogy:
+          "A fast temporary notepad that checks if a payment was already processed.",
+      },
+      {
+        term: "Connection Pool",
+        analogy:
+          "500 checkout lanes—when all 500 are full, new payments wait until they time out.",
+      },
     ],
     startNodeId: "stage-1-triage",
     nodes: {
       "stage-1-triage": {
         id: "stage-1-triage",
         stageIndex: 1,
-        title: "Payments suddenly start failing",
-        subtitle: "9:14 PM · A festival sale sent 4x the usual traffic. Shoppers are seeing checkout errors.",
+        title: "Triage & Blast Radius",
+        subtitle:
+          "9:14 PM · Festival sale traffic is 4x higher than normal. 38% of UPI payments are failing.",
         timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Pod",
+            analogy:
+              "An individual copy of our payment server. If pods show Running with 0 restarts, the servers haven't crashed.",
+          },
+          {
+            term: "Latency p95",
+            analogy:
+              "The response time for the slowest 5% of queries. A low p95 (like 18ms) means the database is answering quickly.",
+          },
+          {
+            term: "Postgres Primary",
+            analogy:
+              "Our main database where final payment records are stored. Checking it early rules out a database outage.",
+          },
+        ],
         plainBrief: {
-          situation: "Shoppers are seeing failed UPI payments and slow checkout. About 38% of payments are failing.",
-          stakes: "Restarting servers blindly won't help: the same buggy code comes back and every server hits Redis at once, making things worse.",
-          firstStep: "Run `kubectl get pods`, `redis-cli info clients` and `git diff HEAD~1` to see where the jam is and what changed.",
+          situation:
+            "Shoppers are seeing slow UPI checkouts and 503 errors—38% of payments are failing.",
+          stakes:
+            "Restarting servers or scaling the database blindly wastes time and can make the traffic jam worse.",
+          firstStep:
+            "Run `kubectl get pods` and `pg_stat_activity --summary` to check whether the payment servers or Postgres database are failing.",
         },
         briefing: {
-          en: "The situation: shoppers are seeing failed UPI payments and slow checkout, about 38 percent failing. The stakes: restarting servers blindly will not help, because the same buggy code comes back and every server hits Redis at once. Your first step: run kubectl get pods, redis-cli info clients and git diff, to see where the jam is and what changed.",
-          hi: "अलर्ट! बेंगलुरु चेकआउट क्लस्टर पर P0 घटना हुई है। UPI पेमेंट फेलियर 38 प्रतिशत पार कर गए हैं और लेटेंसी 4 सेकंड से ज़्यादा है। पहले क्लस्टर, Redis पूल और हाल के डिप्लॉय की जांच करें—अंधाधुंध पॉड रीस्टार्ट न करें।",
-          kn: "ಎಚ್ಚರಿಕೆ! ಬೆಂಗಳೂರು ಚೆಕ್‌ಔಟ್ ಕ್ಲಸ್ಟರ್‌ನಲ್ಲಿ P0 ಅವಘಡ ಸಂಭವಿಸಿದೆ. UPI ಪಾವತಿ ವೈಫಲ್ಯಗಳು ಶೇಕಡಾ 38 ದಾಟಿದ್ದು, ಲೇಟೆನ್ಸಿ 4 ಸೆಕೆಂಡ್‌ಗಿಂತ ಹೆಚ್ಚಾಗಿದೆ. ಪಾಡ್‌ಗಳನ್ನು ತಕ್ಷಣ ರೀಸ್ಟಾರ್ಟ್ ಮಾಡುವ ಮೊದಲು ಕ್ಲಸ್ಟರ್, Redis ಪೂಲ್ ಮತ್ತು ಇತ್ತೀಚಿನ ಡಿಪ್ಲಾಯ್ ಪರಿಶೀಲಿಸಿ.",
+          en: "Step 1: Triage and blast radius. Shoppers are seeing 503 checkout errors and 38 percent of UPI payments are failing. Before restarting anything, run kubectl get pods and pg_stat_activity --summary to see if the payment pods or Postgres primary database are healthy.",
+          hi: "चरण 1: ट्राइएज। बेंगलुरु चेकआउट क्लस्टर में 38 प्रतिशत UPI पेमेंट फेल हो रहे हैं। पॉड्स को रीस्टार्ट करने से पहले `kubectl get pods` और `pg_stat_activity --summary` चलाकर पॉड्स और Postgres डेटाबेस की सेहत जांचें।",
+          kn: "ಹಂತ 1: ಟ್ರಯಾಜ್. ಬೆಂಗಳೂರು ಚೆಕ್‌ಔಟ್ ಕ್ಲಸ್ಟರ್‌ನಲ್ಲಿ ಶೇಕಡಾ 38 UPI ಪಾವತಿಗಳು ವಿಫಲವಾಗುತ್ತಿವೆ. ಪಾಡ್‌ಗಳನ್ನು ರೀಸ್ಟಾರ್ಟ್ ಮಾಡುವ ಮೊದಲು `kubectl get pods` ಮತ್ತು `pg_stat_activity --summary` ರನ್ ಮಾಡಿ ಪರಿಶೀಲಿಸಿ.",
         },
         guidedHint:
-          "Try `kubectl get pods`, `redis-cli info clients` or `git diff HEAD~1` first. They show what is slowing checkout down before you pick a fix.",
+          "Run `kubectl get pods` and `pg_stat_activity --summary` first. You'll see Postgres is healthy and the real heat is on `redis-idempotency-0`.",
         metrics: {
           errorRate: 38.4,
           p99LatencyMs: 4420,
@@ -215,8 +258,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             timestamp: "21:14:02.114",
             service: "envoy-edge",
             level: "ERROR",
-            message: "upstream connect error or disconnect/reset before headers. reset reason: overflow (checkout-api:8080)",
-            plain: "The front-door proxy gave up because too many requests were waiting for checkout.",
+            message:
+              "upstream connect error or disconnect/reset before headers. reset reason: overflow (checkout-api:8080)",
+            plain:
+              "The front-door proxy gave up because too many payment requests were backed up waiting for checkout.",
             highlight: true,
           },
           {
@@ -224,8 +269,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             timestamp: "21:14:03.402",
             service: "checkout-api-7f9b",
             level: "CRITICAL",
-            message: "redis.PoolTimeout: connection pool exhausted (active=500/500, waiters=1842) key=idemp:upi:*",
-            plain: "Checkout ran out of free Redis connections (all 500 lanes busy, 1,842 payments waiting), so payments time out.",
+            message:
+              "redis.PoolTimeout: connection pool exhausted (active=500/500, waiters=1842) key=idemp:upi:*",
+            plain:
+              "All 500 Redis connection lanes are full and 1,842 payments are stuck waiting until they time out.",
             highlight: true,
           },
           {
@@ -233,8 +280,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             timestamp: "21:14:04.019",
             service: "checkout-api-3c2a",
             level: "WARN",
-            message: "retry-middleware: retrying UPI ledger lock attempt=4/5 backoff=50ms (jitter=disabled)",
-            plain: "Failed payments keep retrying with no pause, which piles on even more traffic.",
+            message:
+              "retry-middleware: retrying UPI ledger lock attempt=4/5 backoff=50ms (jitter=disabled)",
+            plain:
+              "Failed payments keep retrying immediately with no pause, piling even more traffic onto the system.",
           },
           {
             id: "l4",
@@ -242,63 +291,407 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             service: "pg-primary-01",
             level: "INFO",
             message: "connection utilization 44% (220/500), query p95=18ms — healthy",
-            plain: "The database is fine: it is using under half its capacity and answering quickly.",
+            plain:
+              "The main Postgres database is healthy: under half full and answering queries in 18ms.",
           },
         ],
         availableCommands: [
           {
             command: "kubectl get pods",
             aliases: ["k get pods", "kubectl get po"],
-            description: "Shows whether the checkout servers are healthy or struggling.",
+            description: "Check whether checkout servers and Redis pods are running or crashing.",
             output: [
               "NAME                            READY   STATUS    RESTARTS   CPU    MEM",
               "checkout-api-7f9b8d4c6-2x8kl    1/1     Running   0          94%    612Mi",
               "checkout-api-7f9b8d4c6-3c2am    1/1     Running   0          96%    640Mi",
               "checkout-api-7f9b8d4c6-9q1pz    1/1     Running   0          92%    598Mi",
               "redis-idempotency-0             1/1     Running   0          99%    1.9Gi",
-              "NOTE: All pods are Running (0 OOMKilled). CPU saturation is concentrated on redis-idempotency-0.",
+              "NOTE: All pods are Running (0 crashes). CPU saturation is concentrated on redis-idempotency-0.",
             ],
             unlocksClue: {
               id: "clue-pods-healthy",
-              label: "Servers are fine — the cache is jammed",
-              detail: "The checkout servers are running normally. The shared cache (Redis) is at 99% load and is the real bottleneck.",
+              label: "Pods Alive — Redis at 99% CPU",
+              detail:
+                "Checkout pods haven't crashed; the bottleneck is concentrated on redis-idempotency-0.",
             },
           },
           {
+            command: "pg_stat_activity --summary",
+            aliases: ["pg_stat_activity", "psql"],
+            description: "Check whether the Postgres primary database is slow or locked up.",
+            output: [
+              "db_role=primary  active_conns=220/500 (44%)  blocked_locks=0",
+              "query_latency_p95=18ms  replication_lag=12ms",
+              "STATUS: Postgres primary is healthy and NOT the bottleneck.",
+            ],
+            unlocksClue: {
+              id: "clue-pg-healthy",
+              label: "Postgres Primary Healthy (p95 18ms)",
+              detail:
+                "Database has zero blocked locks and 18ms p95 latency—no need to touch Postgres.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "c1-inspect-redis",
+            label: "Rule out Postgres & investigate the Redis cache pool next",
+            commandEquivalent: "redis-cli ping && echo 'switching focus to redis-idempotency-0'",
+            impactSummary:
+              "Moves to Step 2 to inspect why Redis is pegged at 99% CPU and exhausting the 500-lane pool.",
+            riskLevel: "low",
+            nextNodeId: "stage-2-redis-pool",
+            metricDelta: { errorRate: 0, p99LatencyMs: 0, uptimeScore: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["triage-first", "ruled-out-db"],
+            isOptimal: true,
+            outcomeNote:
+              "Good triage: pods are alive and Postgres is healthy, so you focused directly on Redis.",
+          },
+          {
+            id: "c1-restart-pods",
+            label: "Force a rolling restart of all checkout-api pods right now",
+            commandEquivalent: "kubectl rollout restart deployment/checkout-api",
+            impactSummary:
+              "Fresh pods still run the same code and reconnect all at once, making Redis saturation worse.",
+            riskLevel: "high",
+            nextNodeId: "stage-2-thundering-herd",
+            metricDelta: {
+              errorRate: 14.5,
+              p99LatencyMs: 1950,
+              uptimeScore: -14.5,
+              revenueAtRiskUsd: 9200,
+              activeConnections: 1900,
+            },
+            scoreDelta: { diagnostics: 4, mitigation: 2, composure: 6, communication: 8 },
+            tags: ["blind-restart", "thundering-herd"],
+            isOptimal: false,
+            outcomeNote:
+              "Restarting pods before checking Redis caused a reconnect stampede and pushed errors past 52%.",
+          },
+          {
+            id: "c1-failover-pg",
+            label: "Fail over Postgres primary to a bigger database instance",
+            commandEquivalent: "rds-ctl failover --cluster=pg-primary-01 --class=r6g.8xlarge",
+            impactSummary:
+              "Causes a 60-second write blackout even though Postgres was already healthy at 18ms p95.",
+            riskLevel: "high",
+            nextNodeId: "stage-2-redis-pool",
+            metricDelta: {
+              errorRate: 8.0,
+              p99LatencyMs: 900,
+              uptimeScore: -8.0,
+              revenueAtRiskUsd: 4500,
+            },
+            scoreDelta: { diagnostics: 4, mitigation: 4, composure: 6, communication: 8 },
+            tags: ["unnecessary-db-failover"],
+            isOptimal: false,
+            outcomeNote:
+              "Postgres failover paused writes for 60 seconds without fixing the Redis bottleneck.",
+          },
+        ],
+      },
+
+      "stage-2-redis-pool": {
+        id: "stage-2-redis-pool",
+        stageIndex: 2,
+        title: "Cache Pool Bottleneck",
+        subtitle:
+          "9:15 PM · Redis is at 99% CPU and checkout logs show `redis.PoolTimeout (500/500)`.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Redis Cache",
+            analogy:
+              "A fast temporary notepad that checks if a payment was already processed so nobody is charged twice.",
+          },
+          {
+            term: "Connection Pool (500/500)",
+            analogy:
+              "500 checkout lanes connecting our app to Redis—when all 500 are full, new payments have to wait in line.",
+          },
+          {
+            term: "Pool Timeout",
+            analogy:
+              "When a waiting payment runs out of patience before a lane opens up, failing with a 503 error.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Every checkout server is waiting on Redis, and all 500 connection pool lanes are jammed.",
+          stakes:
+            "Turning off the Redis check speeds things up, but shoppers who retry will get double-charged.",
+          firstStep:
+            "Run `redis-cli info clients` to inspect connected clients and see what slow command is freezing Redis.",
+        },
+        briefing: {
+          en: "Step 2: Cache pool bottleneck. All 500 Redis connection lanes are full and payments are timing out. Run redis-cli info clients to see how many clients are blocked and which command is freezing Redis.",
+          hi: "चरण 2: कैश पूल बॉटलनेक। Redis के सभी 500 कनेक्शन लेन भरे हैं। `redis-cli info clients` चलाकर देखें कि कौन सा कमांड Redis को धीमा कर रहा है।",
+          kn: "ಹಂತ 2: ಕ್ಯಾಶ್ ಪೂಲ್ ಅಡಚಣೆ. ಎಲ್ಲಾ 500 Redis ಕನೆಕ್ಷನ್ ಲೇನ್‌ಗಳು ತುಂಬಿವೆ. `redis-cli info clients` ರನ್ ಮಾಡಿ ಯಾವ ಕಮಾಂಡ್ Redis ಅನ್ನು ನಿಧಾನಗೊಳಿಸುತ್ತಿದೆ ಎಂದು ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `redis-cli info clients` in the terminal—look at the `# Slowlog Top Entry` line at the bottom of its output.",
+        metrics: {
+          errorRate: 38.4,
+          p99LatencyMs: 4420,
+          uptimeScore: 61.6,
+          revenueAtRiskUsd: 14200,
+          activeConnections: 9980,
+        },
+        logs: [
+          {
+            id: "l2-pool",
+            timestamp: "21:15:01.210",
+            service: "checkout-api-7f9b",
+            level: "CRITICAL",
+            message:
+              "redis.PoolTimeout: 500/500 connections in use; avg wait=3890ms on redis-idempotency-0",
+            plain:
+              "Every single Redis lane is busy, so new payments sit waiting nearly 4 seconds before failing.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
             command: "redis-cli info clients",
             aliases: ["redis info", "redis-cli"],
-            description: "Shows how many connections the cache is handling and which ones are stuck.",
+            description: "Inspect active Redis clients, blocked waiters, and the slowest command.",
             output: [
               "# Clients",
               "connected_clients:9980",
               "maxclients:10000",
               "blocked_clients:1842",
-              "client_recent_max_input_buffer:65536",
               "# Slowlog Top Entry",
               "1) (integer) 48219  duration_us=184200  cmd='KEYS idemp:upi:*'",
-              "WARNING: O(N) 'KEYS idemp:upi:*' executed 310 req/sec blocking single-threaded Redis event loop!",
+              "WARNING: Slow wildcard `KEYS idemp:upi:*` running 310 req/sec is blocking Redis's single thread!",
             ],
             unlocksClue: {
               id: "clue-redis-keys",
-              label: "One slow lookup is clogging the cache",
-              detail: "On every retry, checkout runs a slow search over all payment keys (`KEYS`), which freezes Redis for everyone else.",
+              label: "Wildcard KEYS Command Freezing Redis",
+              detail:
+                "checkout-api is running `KEYS idemp:upi:*` 310 times/sec, taking 184ms each and blocking all other requests.",
             },
             logInjection: [
               {
                 id: "l-inj-1",
-                timestamp: "21:14:19.004",
+                timestamp: "21:15:19.004",
                 service: "redis-idempotency-0",
                 level: "CRITICAL",
-                message: "SLOWLOG: command `KEYS idemp:upi:*` took 184ms scanning 412,900 keys",
-            plain: "One Redis search took 184ms because it scanned every payment key, and that blocked everyone else.",
+                message:
+                  "SLOWLOG: command `KEYS idemp:upi:*` took 184ms scanning 412,900 keys",
+                plain:
+                  "One Redis search took 184ms because it scanned all 412,900 payment keys, freezing everyone else.",
                 highlight: true,
               },
             ],
           },
+        ],
+        choices: [
+          {
+            id: "c2-check-diff",
+            label: "Check the latest code deploy to see where `KEYS idemp:upi:*` came from",
+            commandEquivalent: "git log -1 --oneline",
+            impactSummary:
+              "Moves to Step 3 to inspect the recent release diff before touching production.",
+            riskLevel: "low",
+            nextNodeId: "stage-3-code-diff",
+            metricDelta: { errorRate: 0, p99LatencyMs: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["redis-slowlog", "root-cause-first"],
+            isOptimal: true,
+            outcomeNote:
+              "You spotted the `KEYS idemp:upi:*` slowlog entry and went straight to the recent code diff.",
+          },
+          {
+            id: "c2-bypass-idempotency",
+            label: "Turn off the duplicate-payment Redis check to relieve load",
+            commandEquivalent: "curl -X POST http://flags.internal/v1/upi_idempotency=off",
+            impactSummary:
+              "Drops Redis load right away, but retrying shoppers immediately get charged twice.",
+            riskLevel: "high",
+            nextNodeId: "stage-3-duplicate-debits",
+            metricDelta: {
+              errorRate: -18.0,
+              p99LatencyMs: -2200,
+              uptimeScore: 10.0,
+              revenueAtRiskUsd: 18000,
+            },
+            scoreDelta: { diagnostics: 6, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["disabled-safety-guard", "duplicate-debits"],
+            isOptimal: false,
+            outcomeNote:
+              "Latency dropped, but turning off duplicate-payment checks triggered 184 double charges in 40 seconds!",
+          },
+        ],
+      },
+
+      "stage-2-thundering-herd": {
+        id: "stage-2-thundering-herd",
+        stageIndex: 2,
+        title: "Recovering from Restart Stampede",
+        subtitle:
+          "9:15 PM · Restarting pods made saturation worse. Error rate climbed to 52.9%.",
+        timeBudgetSec: 75,
+        concepts: [
+          {
+            term: "Redis Cache",
+            analogy:
+              "A fast temporary notepad that checks if a payment was already processed.",
+          },
+          {
+            term: "Connection Pool (500/500)",
+            analogy:
+              "500 checkout lanes—restarting all pods caused every pod to open new lanes at the exact same instant.",
+          },
+          {
+            term: "Pool Timeout",
+            analogy:
+              "Payments timing out because Redis hit its 10,000 max client limit.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Restarting pods caused 12 new servers to slam Redis at once, pushing errors to 52.9%.",
+          stakes:
+            "Wiping Redis (`FLUSHALL`) would delete live payment records and cause mass double charges.",
+          firstStep:
+            "Run `redis-cli info clients` to confirm the slow `KEYS` command is still choking Redis, then check the recent code diff.",
+        },
+        briefing: {
+          en: "Step 2: Restarting pods made things worse and errors are past 52 percent. Run redis-cli info clients to see what is blocking Redis, then inspect the recent code change.",
+          hi: "चरण 2: पॉड्स रीस्टार्ट करने से एरर 52 प्रतिशत पार हो गए हैं। `redis-cli info clients` चलाकर असली कारण देखें और फिर हाल का कोड डिफ़ जांचें।",
+          kn: "ಹಂತ 2: ಪಾಡ್ ರೀಸ್ಟಾರ್ಟ್ ಮಾಡಿದ ನಂತರ ದೋಷಗಳು ಶೇಕಡಾ 52 ದಾಟಿವೆ. `redis-cli info clients` ರನ್ ಮಾಡಿ ನಿಜವಾದ ಕಾರಣ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `redis-cli info clients`, then move to Step 3 to inspect the recent commit with `git diff HEAD~1`.",
+        metrics: {
+          errorRate: 52.9,
+          p99LatencyMs: 6370,
+          uptimeScore: 47.1,
+          revenueAtRiskUsd: 23400,
+          activeConnections: 10000,
+        },
+        logs: [
+          {
+            id: "l-herd-1",
+            timestamp: "21:15:12.400",
+            service: "checkout-api-9q1p",
+            level: "CRITICAL",
+            message:
+              "pod-restart-storm: 12 fresh pods opened 6,000 connections simultaneously; maxclients=10000 reached",
+            plain:
+              "Restarting made 12 new servers connect to Redis all at once, using up every connection slot.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "redis-cli info clients",
+            aliases: ["redis info", "redis-cli"],
+            description: "Inspect Redis active clients and see why it's still blocked.",
+            output: [
+              "connected_clients:10000 / maxclients:10000 (SATURATED)",
+              "blocked_clients:2640",
+              "SLOWLOG: cmd='KEYS idemp:upi:*' duration_us=212000",
+            ],
+            unlocksClue: {
+              id: "clue-redis-keys",
+              label: "Wildcard KEYS Command Freezing Redis",
+              detail:
+                "Even after restarting pods, `KEYS idemp:upi:*` is still flooding Redis.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "c2h-check-diff",
+            label: "Stop restarting and inspect the recent code deploy (`git diff`)",
+            commandEquivalent: "git log -1 --oneline",
+            impactSummary: "Moves to Step 3 so you can verify the buggy commit and roll back cleanly.",
+            riskLevel: "low",
+            nextNodeId: "stage-3-code-diff",
+            metricDelta: { errorRate: -4.0, p99LatencyMs: -600, uptimeScore: 4.0 },
+            scoreDelta: { diagnostics: 16, mitigation: 14, composure: 16, communication: 14 },
+            tags: ["course-correction"],
+            isOptimal: true,
+            outcomeNote: "Good recovery—you stopped restarting and moved to inspect the code diff.",
+          },
+          {
+            id: "c2h-flushall",
+            label: "Run `redis-cli FLUSHALL` to wipe Redis memory and free connections",
+            commandEquivalent: "redis-cli FLUSHALL",
+            impactSummary:
+              "Erases every live payment receipt during peak traffic, causing mass double charges.",
+            riskLevel: "high",
+            nextNodeId: "terminal-catastrophic",
+            metricDelta: { errorRate: 25, revenueAtRiskUsd: 55000 },
+            scoreDelta: { diagnostics: 0, mitigation: -15, composure: 0, communication: 0 },
+            tags: ["destructive-command", "data-loss"],
+            isOptimal: false,
+            outcomeNote:
+              "FLUSHALL erased 412k active payment keys mid-outage, triggering mass double charges.",
+          },
+        ],
+      },
+
+      "stage-3-code-diff": {
+        id: "stage-3-code-diff",
+        stageIndex: 3,
+        title: "Code Regression Diff",
+        subtitle:
+          "9:16 PM · Release v2.18.4 shipped 12 minutes ago—right before checkout slowed down.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Idempotency Key",
+            analogy:
+              "A unique receipt ID for each payment attempt. Checking it guarantees a shopper is never charged twice if they tap Pay again.",
+          },
+          {
+            term: "Wildcard KEYS Scan",
+            analogy:
+              "Asking Redis to search every single payment key (`idemp:upi:*`) one by one instead of looking up one exact receipt—freezing Redis for everyone else.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "You confirmed `KEYS idemp:upi:*` is blocking Redis, and a new release (v2.18.4) went live 12 minutes ago.",
+          stakes:
+            "Confirming the exact buggy line proves a rollback will fix the outage safely.",
+          firstStep:
+            "Run `git diff HEAD~1` in the terminal to inspect what v2.18.4 changed.",
+        },
+        briefing: {
+          en: "Step 3: Code regression diff. Release 2.18.4 was deployed 12 minutes ago, right before the slowdown started. Run git diff HEAD~1 to see the exact line that introduced the slow wildcard KEYS scan.",
+          hi: "चरण 3: कोड डिफ़ जांच। 12 मिनट पहले रिलीज़ v2.18.4 डिप्लॉय हुई थी। `git diff HEAD~1` चलाकर देखें कि धीमा `KEYS` स्कैन किस बदलाव से आया।",
+          kn: "ಹಂತ 3: ಕೋಡ್ ಬದಲಾವಣೆ ಪರಿಶೀಲನೆ. 12 ನಿಮಿಷಗಳ ಹಿಂದೆ v2.18.4 ಬಿಡುಗಡೆಯಾಗಿದೆ. `git diff HEAD~1` ರನ್ ಮಾಡಿ ನಿಧಾನವಾದ `KEYS` ಸ್ಕ್ಯಾನ್ ಎಲ್ಲಿಂದ ಬಂತು ಎಂದು ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `git diff HEAD~1` to confirm v2.18.4 replaced fast `Exists` with slow `Keys(\"idemp:upi:*\")`.",
+        metrics: {
+          errorRate: 38.4,
+          p99LatencyMs: 4420,
+          uptimeScore: 61.6,
+          revenueAtRiskUsd: 14200,
+          activeConnections: 9980,
+        },
+        logs: [
+          {
+            id: "l3-deploy",
+            timestamp: "21:02:11.000",
+            service: "deploy-bot",
+            level: "INFO",
+            message:
+              "deployed checkout-api v2.18.4 (commit 8a4f21c) — feat(upi): duplicate-charge guard",
+            plain:
+              "A new version of checkout (v2.18.4) was shipped 12 minutes ago, right before errors began.",
+          },
+        ],
+        availableCommands: [
           {
             command: "git diff HEAD~1",
             aliases: ["cat deploy.diff", "git log -1 -p"],
-            description: "Shows the code change shipped 12 minutes ago, right before things broke.",
+            description: "View the exact code lines changed in release v2.18.4.",
             output: [
               "commit 8a4f21c (12m ago) — feat(upi): duplicate-charge guard v2.18.4",
               "--- a/internal/upi/idempotency.go",
@@ -310,233 +703,97 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             ],
             unlocksClue: {
               id: "clue-bad-deploy",
-              label: "A recent update caused this",
-              detail: "Release v2.18.4 swapped a quick key check for a slow full search and removed the pause between retries.",
+              label: "Buggy Commit 8a4f21c Found",
+              detail:
+                "v2.18.4 swapped fast O(1) EXISTS for a full-table O(N) KEYS scan and removed retry jitter.",
             },
           },
         ],
         choices: [
           {
-            id: "c1-rollback-canary",
-            label: "Undo the latest update (back to v2.18.3)",
-            commandEquivalent: "kubectl rollout undo deployment/checkout-api --to-revision=41",
-            impactSummary: "Removes the code change that caused the slowdown, and nobody gets charged twice.",
+            id: "c3-prep-rollback",
+            label: "Confirm v2.18.4 is the root cause & move to rollback mitigation",
+            commandEquivalent: "kubectl rollout history deployment/checkout-api",
+            impactSummary:
+              "Moves to Step 4 to safely roll back to v2.18.3 without losing payment protection.",
             riskLevel: "low",
-            nextNodeId: "stage-2-stabilize",
-            metricDelta: {
-              errorRate: -22.0,
-              p99LatencyMs: -2700,
-              uptimeScore: 22.0,
-              revenueAtRiskUsd: -9400,
-              activeConnections: -5100,
-            },
-            scoreDelta: { diagnostics: 30, mitigation: 32, composure: 28, communication: 24 },
-            tags: ["root-cause-first", "safe-rollback", "redis-internals"],
+            nextNodeId: "stage-4-mitigation",
+            metricDelta: { errorRate: 0, p99LatencyMs: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["git-diff-verified", "root-cause-confirmed"],
             isOptimal: true,
-            outcomeNote: "Undoing the update stopped the slow lookups within 18 seconds and cut cache load from 99% to 38%.",
+            outcomeNote:
+              "Root cause confirmed in commit 8a4f21c: revision 41 (v2.18.3) is ready for rollback.",
           },
           {
-            id: "c1-restart-pods",
-            label: "Restart all checkout servers",
-            commandEquivalent: "kubectl rollout restart deployment/checkout-api",
-            impactSummary: "Gives a brief breather, but the same buggy update comes back and every server hits the cache at once.",
+            id: "c3-flushall",
+            label: "Wipe Redis with `redis-cli FLUSHALL` to make `KEYS` scan faster",
+            commandEquivalent: "redis-cli FLUSHALL",
+            impactSummary:
+              "Deletes every active payment key in Redis, causing widespread duplicate charges.",
             riskLevel: "high",
-            nextNodeId: "stage-2-thundering-herd",
-            metricDelta: {
-              errorRate: 14.5,
-              p99LatencyMs: 1950,
-              uptimeScore: -14.5,
-              revenueAtRiskUsd: 6800,
-              activeConnections: 20,
-            },
-            scoreDelta: { diagnostics: 8, mitigation: 6, composure: 10, communication: 12 },
-            tags: ["premature-restart", "thundering-herd"],
+            nextNodeId: "terminal-catastrophic",
+            metricDelta: { errorRate: 30, revenueAtRiskUsd: 60000 },
+            scoreDelta: { diagnostics: 0, mitigation: -20, composure: 0, communication: 0 },
+            tags: ["destructive-command", "data-loss"],
             isOptimal: false,
-            outcomeNote: "Restarting without finding the cause sent every server at the cache at once and pushed failures past 52%.",
-          },
-          {
-            id: "c1-disable-idempotency",
-            label: "Turn off the duplicate-payment check",
-            commandEquivalent: "curl -X POST http://flags.internal/v1/upi_idempotency=off",
-            impactSummary: "Speeds things up right away, but customers who retry could be charged twice.",
-            riskLevel: "high",
-            nextNodeId: "stage-2-double-charge",
-            metricDelta: {
-              errorRate: -15.0,
-              p99LatencyMs: -2900,
-              uptimeScore: 12.0,
-              revenueAtRiskUsd: 9500,
-              activeConnections: -6200,
-            },
-            scoreDelta: { diagnostics: 12, mitigation: 10, composure: 12, communication: 8 },
-            tags: ["data-integrity-risk", "unsafe-bypass"],
-            isOptimal: false,
-            outcomeNote: "Things sped up, but retried payments immediately started showing up as double charges.",
+            outcomeNote:
+              "FLUSHALL erased 412,900 live payment keys and triggered an emergency payment gateway halt.",
           },
         ],
       },
 
-      "stage-2-stabilize": {
-        id: "stage-2-stabilize",
-        stageIndex: 2,
-        title: "Retry traffic is piling up",
-        subtitle: "9:16 PM · The update was undone, but 14,000 waiting payment retries are now flooding the front door.",
-        timeBudgetSec: 90,
-        briefing: {
-          en: "Good catch! Reverting v2.18.4 stopped the Redis event-loop stall. However, 14,000 mobile clients are still retrying simultaneously without backoff. Check Envoy circuit breakers and Postgres queue depth before opening full traffic.",
-          hi: "बढ़िया निर्णय! v2.18.4 को रोलबैक करने से Redis का ब्लॉकेज रुक गया। लेकिन 14,000 मोबाइल क्लाइंट बिना बैकऑफ के फिर से प्रयास कर रहे हैं। पूरा ट्रैफिक खोलने से पहले Envoy सर्किट ब्रेकर और कतार की स्थिति जांचें।",
-          kn: "ಅದ್ಭುತ ನಿರ್ಧಾರ! v2.18.4 ರೋಲ್‌ಬ್ಯಾಕ್‌ನಿಂದ Redis ಬ್ಲಾಕ್ ನಿಂತಿದೆ. ಆದರೆ 14,000 ಮೊಬೈಲ್ ಕ್ಲೈಂಟ್‌ಗಳು ಒಮ್ಮೆಲೇ ಮರುಪ್ರಯತ್ನಿಸುತ್ತಿವೆ. ಸಂಪೂರ್ಣ ಟ್ರಾಫಿಕ್ ತೆರೆಯುವ ಮೊದಲು Envoy ಸರ್ಕ್ಯೂಟ್ ಬ್ರೇಕರ್ ಪರಿಶೀಲಿಸಿ.",
-        },
-        guidedHint:
-          "Check `curl -s envoy:9901/stats` and `pg_stat_activity` to see whether the jam is at the front door or in the database.",
-        metrics: {
-          errorRate: 16.4,
-          p99LatencyMs: 1720,
-          uptimeScore: 83.6,
-          revenueAtRiskUsd: 4800,
-          activeConnections: 4880,
-        },
-        logs: [
-          {
-            id: "l2-1",
-            timestamp: "21:16:04.221",
-            service: "checkout-api-v2.18.3",
-            level: "INFO",
-            message: "rollout complete: O(1) EXISTS restored; redis-idempotency-0 CPU dropped to 38%",
-            plain: "The rollback worked: Redis is back to quick lookups and its load dropped to 38%.",
-            highlight: true,
-          },
-          {
-            id: "l2-2",
-            timestamp: "21:16:07.840",
-            service: "envoy-edge",
-            level: "WARN",
-            message: "retry_budget_exceeded: 64% of inbound requests are client retries (threshold=20%)",
-            plain: "Most incoming traffic is now apps retrying failed payments, not new customers.",
-            highlight: true,
-          },
-          {
-            id: "l2-3",
-            timestamp: "21:16:09.104",
-            service: "upi-gateway-worker",
-            level: "WARN",
-            message: "npci_partner_429: upstream bank rate limit approaching 91% of quota",
-            plain: "The bank partner is close to its limit and may start rejecting payments.",
-          },
-        ],
-        availableCommands: [
-          {
-            command: "curl -s envoy:9901/stats",
-            aliases: ["envoy stats", "curl envoy"],
-            description: "Shows how many retries the front-door proxy is handling and rejecting.",
-            output: [
-              "cluster.checkout.upstream_rq_retry: 89420",
-              "cluster.checkout.upstream_rq_retry_overflow: 14210",
-              "cluster.checkout.upstream_cx_active: 4880",
-              "cluster.npci_bank.rq_429_rate: 12.4%",
-              "RECOMMENDATION: Enforce adaptive rate-limit + Retry-After jitter headers to protect NPCI quota.",
-            ],
-            unlocksClue: {
-              id: "clue-envoy-retry-storm",
-              label: "Apps keep retrying and making it worse",
-              detail: "Most incoming traffic is automatic retries, and the bank partner is now telling us to slow down.",
-            },
-          },
-          {
-            command: "pg_stat_activity",
-            aliases: ["psql", "pg stat"],
-            description: "Shows whether the payments database is stuck waiting on locks.",
-            output: [
-              "active_txns: 142 | waiting_on_lock: 3 | longest_query_ms: 42",
-              "ledger_integrity_check: PASS (0 duplicate settlements detected)",
-              "replication_lag_ms: 14ms",
-            ],
-            unlocksClue: {
-              id: "clue-pg-clean",
-              label: "The database is healthy",
-              detail: "The database has no duplicate payments and is keeping up fine, so it doesn't need a bigger machine.",
-            },
-          },
-        ],
-        choices: [
-          {
-            id: "c2-adaptive-shed",
-            label: "Slow down retries gently and post a status update",
-            commandEquivalent: "envoyctl apply --retry-budget=15% --retry-after-jitter=2s-8s && statuspage post",
-            impactSummary: "Spaces out retries so banks aren't overloaded, and tells merchants what's happening.",
-            riskLevel: "low",
-            nextNodeId: "stage-3-verify",
-            metricDelta: {
-              errorRate: -14.2,
-              p99LatencyMs: -1480,
-              uptimeScore: 14.2,
-              revenueAtRiskUsd: -4600,
-              activeConnections: -3200,
-            },
-            scoreDelta: { diagnostics: 30, mitigation: 34, composure: 32, communication: 36 },
-            tags: ["load-shedding", "incident-comms", "backpressure"],
-            isOptimal: true,
-            outcomeNote: "Spreading out the retries calmed the spike in 45 seconds without upsetting the banks.",
-          },
-          {
-            id: "c2-scale-db",
-            label: "Switch the database to a bigger machine",
-            commandEquivalent: "rds-ctl failover --cluster=pg-primary-01 --class=r6g.8xlarge",
-            impactSummary: "Causes about a minute where no payments can be saved, even though the database was fine.",
-            riskLevel: "high",
-            nextNodeId: "end-degraded",
-            metricDelta: {
-              errorRate: 18.0,
-              p99LatencyMs: 2100,
-              uptimeScore: -18.0,
-              revenueAtRiskUsd: 5200,
-              activeConnections: 1100,
-            },
-            scoreDelta: { diagnostics: 6, mitigation: 8, composure: 10, communication: 14 },
-            tags: ["misdiagnosed-db", "unnecessary-failover"],
-            isOptimal: false,
-            outcomeNote: "The needless database switch froze payment saving for 62 seconds, while the real jam was retry traffic.",
-          },
-        ],
-      },
-
-      "stage-2-thundering-herd": {
-        id: "stage-2-thundering-herd",
-        stageIndex: 2,
-        title: "Recovering from a restart stampede",
-        subtitle: "9:16 PM · Restarting made things worse. Failures are now at 52.9%.",
+      "stage-3-duplicate-debits": {
+        id: "stage-3-duplicate-debits",
+        stageIndex: 3,
+        title: "Containing Duplicate Charges",
+        subtitle:
+          "9:16 PM · Turning off idempotency caused 184 double UPI charges in 40 seconds.",
         timeBudgetSec: 75,
+        concepts: [
+          {
+            term: "Idempotency Key",
+            analogy:
+              "The receipt check you just disabled—without it, every retried tap charges the customer again.",
+          },
+          {
+            term: "Wildcard KEYS Scan",
+            analogy:
+              "The slow search in v2.18.4 that caused the outage in the first place.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Disabling the duplicate-payment check caused 184 shoppers to be charged twice.",
+          stakes:
+            "Leaving the check off will trigger an automatic gateway shutdown and regulator penalties.",
+          firstStep:
+            "Run `git diff HEAD~1` to verify the v2.18.4 bug, then re-enable the check and move to rollback.",
+        },
         briefing: {
-          en: "Escalation! The rolling restart triggered a thundering herd on Redis and errors jumped above 52 percent. You still have one window to recover cleanly: inspect `git diff HEAD~1` or `redis-cli info clients` and execute a real root-cause fix.",
-          hi: "एस्केलेशन! रोलिंग रीस्टार्ट से Redis पर थंडरिंग हर्ड बढ़ गया और एरर 52 प्रतिशत पार हो गए। अभी भी सुधार का मौका है—`git diff HEAD~1` की जांच करें और असली रूट कॉज़ ठीक करें।",
-          kn: "ತುರ್ತು ಪರಿಸ್ಥಿತಿ! ಪಾಡ್ ರೀಸ್ಟಾರ್ಟ್‌ನಿಂದ Redis ಮೇಲೆ ಒತ್ತಡ ಹೆಚ್ಚಾಗಿ ದೋಷ ದರ ಶೇಕಡಾ 52 ದಾಟಿದೆ. `git diff HEAD~1` ಪರಿಶೀಲಿಸಿ ನಿಜವಾದ ಸಮಸ್ಯೆಯನ್ನು ಈಗಲೇ ಸರಿಪಡಿಸಿ.",
+          en: "Step 3: Duplicate charges detected! 184 shoppers were charged twice after turning off idempotency. Run git diff HEAD~1, re-enable the check, and prepare to roll back v2.18.4 immediately.",
+          hi: "चरण 3: डुप्लिकेट चार्ज अलर्ट! इडेम्पोटेंसी बंद करने से 184 ग्राहकों से दो बार पैसे कट गए। `git diff HEAD~1` चलाएं और तुरंत चेक वापस चालू करें।",
+          kn: "ಹಂತ 3: ಡಬಲ್ ಚಾರ್ಜ್ ಎಚ್ಚರಿಕೆ! 184 ಗ್ರಾಹಕರಿಗೆ ಎರಡು ಬಾರಿ ಹಣ ಕಡಿತವಾಗಿದೆ. ತಕ್ಷಣ ಚೆಕ್ ಅನ್ನು ಮರಳಿ ಆನ್ ಮಾಡಿ ರೋಲ್‌ಬ್ಯಾಕ್ ಮಾಡಿ.",
         },
         guidedHint:
-          "Run `git diff HEAD~1` to confirm the update caused it, then undo it and slow down incoming retries.",
+          "Run `git diff HEAD~1`, then pick the option that re-enables idempotency and starts refunds.",
         metrics: {
-          errorRate: 52.9,
-          p99LatencyMs: 6370,
-          uptimeScore: 47.1,
-          revenueAtRiskUsd: 21000,
-          activeConnections: 10000,
+          errorRate: 20.4,
+          p99LatencyMs: 2220,
+          uptimeScore: 71.6,
+          revenueAtRiskUsd: 32200,
+          activeConnections: 6200,
         },
         logs: [
           {
-            id: "l2th-1",
-            timestamp: "21:16:12.011",
-            service: "checkout-api",
+            id: "l-dup-1",
+            timestamp: "21:16:08.510",
+            service: "ledger-reconciler",
             level: "CRITICAL",
-            message: "pod-restart-storm: 12 fresh pods opened 6,000 connections simultaneously; maxclients=10000 reached",
-            plain: "Restarting made 12 new servers all connect to Redis at once and use up every connection.",
-            highlight: true,
-          },
-          {
-            id: "l2th-2",
-            timestamp: "21:16:14.770",
-            service: "redis-idempotency-0",
-            level: "CRITICAL",
-            message: "ERR max number of clients reached; SLOWLOG still flooded with KEYS idemp:upi:*",
-            plain: "Redis refused new connections because its limit was reached, and slow searches are still clogging it.",
+            message:
+              "DUPLICATE_DEBIT_DETECTED: 184 orders settled twice after upi_idempotency flag disabled",
+            plain:
+              "184 customers were charged twice because the duplicate-payment check was turned off.",
             highlight: true,
           },
         ],
@@ -544,302 +801,303 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           {
             command: "git diff HEAD~1",
             aliases: ["cat deploy.diff"],
-            description: "Shows what changed in update v2.18.4 (commit 8a4f21c).",
+            description: "Inspect the buggy v2.18.4 change so you know what to roll back.",
             output: [
-              "commit 8a4f21c — feat(upi): duplicate-charge guard v2.18.4",
-              "- exists, err := rdb.Exists(ctx, \"idemp:upi:\" + txnID).Result()",
-              "+ keys, err := rdb.Keys(ctx, \"idemp:upi:*\").Result()",
-              "CRITICAL: Rolling restart kept running the exact same broken image v2.18.4!",
+              "commit 8a4f21c — v2.18.4 replaced rdb.Exists() with rdb.Keys(\"idemp:upi:*\")",
             ],
             unlocksClue: {
               id: "clue-bad-deploy",
-              label: "A recent update caused this",
-              detail: "Release v2.18.4 swapped a quick key check for a slow full search.",
-            },
-          },
-          {
-            command: "redis-cli client list",
-            aliases: ["redis clients"],
-            description: "Shows which cache connections are idle and which are stuck.",
-            output: [
-              "total_clients=10000 | active_keys_scans=312 | blocked_waiters=4920",
-              "TIP: Rollback deployment first, then apply Envoy circuit breaker to drain.",
-            ],
-            unlocksClue: {
-              id: "clue-maxclients",
-              label: "The cache has run out of connections",
-              detail: "The restart stampede used up every connection slot the cache has.",
+              label: "Buggy Commit 8a4f21c Found",
+              detail: "v2.18.4 introduced the slow KEYS scan; rolling back fixes it safely.",
             },
           },
         ],
         choices: [
           {
-            id: "c2th-recover",
-            label: "Undo the update and let in only 70% of traffic while things drain",
-            commandEquivalent: "kubectl rollout undo deploy/checkout-api && envoyctl shed --pct=30",
-            impactSummary: "Removes the slow code and lets the cache clear its backlog safely.",
-            riskLevel: "medium",
-            nextNodeId: "stage-3-verify",
-            metricDelta: {
-              errorRate: -47.0,
-              p99LatencyMs: -5800,
-              uptimeScore: 47.0,
-              revenueAtRiskUsd: -19500,
-              activeConnections: -7600,
-            },
-            scoreDelta: { diagnostics: 24, mitigation: 26, composure: 24, communication: 22 },
-            tags: ["course-correction", "safe-rollback", "load-shedding"],
-            isOptimal: true,
-            outcomeNote: "Undoing the update and gently limiting traffic rescued the system from a full outage.",
-          },
-          {
-            id: "c2th-flushall",
-            label: "Wipe the entire cache to free things up",
-            commandEquivalent: "redis-cli FLUSHALL",
-            impactSummary: "Deletes every in-progress payment record during peak traffic, so many customers could be charged twice.",
-            riskLevel: "high",
-            nextNodeId: "end-catastrophic",
-            metricDelta: {
-              errorRate: 28.0,
-              p99LatencyMs: 1200,
-              uptimeScore: -28.0,
-              revenueAtRiskUsd: 35000,
-              activeConnections: 0,
-            },
-            scoreDelta: { diagnostics: 2, mitigation: 0, composure: 4, communication: 4 },
-            tags: ["destructive-action", "data-loss"],
-            isOptimal: false,
-            outcomeNote: "Wiping the cache erased 412k in-progress payment records, causing many double charges and a mandatory regulator report.",
-          },
-        ],
-      },
-
-      "stage-2-double-charge": {
-        id: "stage-2-double-charge",
-        stageIndex: 2,
-        title: "Stopping the duplicate charges",
-        subtitle: "9:16 PM · Skipping the duplicate-payment check caused 184 double charges in 40 seconds.",
-        timeBudgetSec: 75,
-        briefing: {
-          en: "Critical financial alert! Disabling Redis idempotency dropped latency, but 184 customers were double-debited during retries. Immediately re-enable idempotency with a safe rollback or contain settlement exposure.",
-          hi: "गंभीर वित्तीय अलर्ट! Redis इडेम्पोटेंसी बंद करने से 184 ग्राहकों से दो बार पैसे कट गए। तुरंत रोलबैक के साथ इडेम्पोटेंसी चालू करें और नुकसान रोकें।",
-          kn: "ಗಂಭೀರ ಹಣಕಾಸು ಎಚ್ಚರಿಕೆ! Redis ಇಡೆಂಪೊಟೆನ್ಸಿ ನಿಷ್ಕ್ರಿಯಗೊಳಿಸಿದ ಕಾರಣ 184 ಗ್ರಾಹಕರಿಂದ ಎರಡು ಬಾರಿ ಹಣ ಕಡಿತವಾಗಿದೆ. ತಕ್ಷಣ ರೋಲ್‌ಬ್ಯಾಕ್ ಮಾಡಿ ಇಡೆಂಪೊಟೆನ್ಸಿ ಮರುಸ್ಥಾಪಿಸಿ.",
-        },
-        guidedHint:
-          "Run `pg_stat_activity` to see how many double charges happened, then undo the update and turn the check back on.",
-        metrics: {
-          errorRate: 23.4,
-          p99LatencyMs: 1520,
-          uptimeScore: 73.6,
-          revenueAtRiskUsd: 23700,
-          activeConnections: 3780,
-        },
-        logs: [
-          {
-            id: "l2dc-1",
-            timestamp: "21:16:08.550",
-            service: "ledger-reconciler",
-            level: "CRITICAL",
-            message: "DUPLICATE_DEBIT_DETECTED: 184 orders settled twice after upi_idempotency flag disabled",
-            plain: "184 customers were charged twice because the duplicate-payment check was off.",
-            highlight: true,
-          },
-          {
-            id: "l2dc-2",
-            timestamp: "21:16:11.210",
-            service: "risk-engine",
-            level: "ERROR",
-            message: "auto-refund queue growing (+4.6 txns/sec); finance ops paged",
-            plain: "Refunds are queued up and growing; the finance team has been alerted.",
-          },
-        ],
-        availableCommands: [
-          {
-            command: "pg_stat_activity",
-            aliases: ["ledger check"],
-            description: "Shows how many customers were charged twice.",
-            output: [
-              "duplicate_txns_last_60s: 184",
-              "total_exposure_inr: 6,42,800 INR",
-              "RECOMMENDATION: Roll back to v2.18.3 (O(1) EXISTS) and re-enable upi_idempotency flag atomically.",
-            ],
-            unlocksClue: {
-              id: "clue-double-debit-scope",
-              label: "184 customers were charged twice",
-              detail: "The exact list is in the ledger, so every charge can be reversed automatically.",
-            },
-          },
-        ],
-        choices: [
-          {
-            id: "c2dc-restore-rollback",
-            label: "Undo the update, turn the check back on, and refund affected customers",
-            commandEquivalent: "kubectl rollout undo deploy/checkout-api && flags set upi_idempotency=on && ledger refund --window=2m",
-            impactSummary: "Stops new double charges and returns money to the people already hit.",
-            riskLevel: "medium",
-            nextNodeId: "end-degraded",
-            metricDelta: {
-              errorRate: -19.0,
-              p99LatencyMs: -1100,
-              uptimeScore: 19.0,
-              revenueAtRiskUsd: -21500,
-              activeConnections: -2000,
-            },
-            scoreDelta: { diagnostics: 20, mitigation: 22, composure: 20, communication: 24 },
-            tags: ["containment", "reconciliation", "safe-rollback"],
-            isOptimal: true,
-            outcomeNote: "Double charges stopped and refunds started, though the earlier shortcut still counts against you.",
-          },
-          {
-            id: "c2dc-leave-off",
-            label: "Leave the check off until the sale ends and fix it overnight",
-            commandEquivalent: "echo 'defer reconciliation to batch job'",
-            impactSummary: "More customers get charged twice, which is a serious breach of trust.",
-            riskLevel: "high",
-            nextNodeId: "end-catastrophic",
-            metricDelta: {
-              errorRate: 12.0,
-              p99LatencyMs: 400,
-              uptimeScore: -35.0,
-              revenueAtRiskUsd: 42000,
-              activeConnections: 900,
-            },
-            scoreDelta: { diagnostics: 4, mitigation: 2, composure: 6, communication: 2 },
-            tags: ["integrity-breach", "compliance-violation"],
-            isOptimal: false,
-            outcomeNote: "Leaving the check off during a sale made the payment gateway shut everything down.",
-          },
-        ],
-      },
-
-      "stage-3-verify": {
-        id: "stage-3-verify",
-        stageIndex: 3,
-        title: "Confirm it's fixed and prevent a repeat",
-        subtitle: "9:19 PM · Failures are down to 2.2% and responses take 240ms. Now make sure it can't happen again.",
-        timeBudgetSec: 60,
-        briefing: {
-          en: "Metrics are green! Error rate is back below 2.5 percent and p99 latency is 240 milliseconds. Verify synthetic UPI transactions and lock in a CI/Redis guardrail before closing the incident.",
-          hi: "मेट्रिक्स हरे हो गए हैं! एरर रेट 2.5 प्रतिशत से नीचे है और p99 लेटेंसी 240 मिलीसेकंड है। घटना बंद करने से पहले सिंथेटिक UPI ट्रांजैक्शन जांचें और Redis गार्डरेल लॉक करें।",
-          kn: "ಮೆಟ್ರಿಕ್ಸ್ ಸಹಜ ಸ್ಥಿತಿಗೆ ಬಂದಿವೆ! ದೋಷ ದರ ಶೇಕಡಾ 2.5 ಕ್ಕಿಂತ ಕಡಿಮೆಯಾಗಿದೆ ಮತ್ತು p99 ಲೇಟೆನ್ಸಿ 240 ಮಿಲಿಸೆಕೆಂಡ್ ಇದೆ. ಘಟನೆ ಮುಕ್ತಾಯಗೊಳಿಸುವ ಮೊದಲು ಸಿಂಥೆಟಿಕ್ UPI ಪರೀಕ್ಷೆ ನಡೆಸಿ Redis ಗಾರ್ಡ್‌ರೈಲ್ ಸೇರಿಸಿ.",
-        },
-        guidedHint:
-          "Run `curl -I https://api.finpulse.in/v1/health/upi` to check payments work, then block the slow command and write up what happened.",
-        metrics: {
-          errorRate: 2.2,
-          p99LatencyMs: 240,
-          uptimeScore: 97.8,
-          revenueAtRiskUsd: 200,
-          activeConnections: 1680,
-        },
-        logs: [
-          {
-            id: "l3-1",
-            timestamp: "21:19:02.110",
-            service: "envoy-edge",
-            level: "INFO",
-            message: "retry_ratio stabilized at 4.1%; NPCI partner 429 rate = 0.0%",
-            plain: "Retries have calmed down and the bank partner is no longer pushing back.",
-            highlight: true,
-          },
-          {
-            id: "l3-2",
-            timestamp: "21:19:05.908",
-            service: "synthetic-probe-blr",
-            level: "INFO",
-            message: "UPI intent -> collect -> settle E2E latency=218ms status=200 OK",
-            plain: "A full test payment worked from start to finish in 218ms.",
-            highlight: true,
-          },
-        ],
-        availableCommands: [
-          {
-            command: "curl -I https://api.finpulse.in/v1/health/upi",
-            aliases: ["curl health", "healthcheck"],
-            description: "Sends a test payment request to confirm checkout is working again.",
-            output: [
-              "HTTP/2 200 OK",
-              "x-checkout-version: v2.18.3",
-              "x-redis-pool-waiters: 0",
-              "x-idempotency-integrity: VERIFIED",
-              "x-p99-ms: 218",
-            ],
-            unlocksClue: {
-              id: "clue-e2e-verified",
-              label: "Payments confirmed working",
-              detail: "No one is waiting on the cache, the safe version is live, and a test payment finished in 218ms.",
-            },
-          },
-        ],
-        choices: [
-          {
-            id: "c3-acl-postmortem",
-            label: "Block the slow command in Redis, add a CI check, and close with a write-up",
-            commandEquivalent: "redis-cli ACL SETUSER app -keys +exists && statuspage resolve --rca",
-            impactSummary: "Stops this exact problem from returning and gives the team a clear, blame-free summary.",
+            id: "c3d-reenable",
+            label: "Re-enable idempotency, queue auto-refunds & move to rollback",
+            commandEquivalent: "flags set upi_idempotency=on && ledger refund --window=2m",
+            impactSummary:
+              "Stops new double charges right away and moves to Step 4 to roll back v2.18.4.",
             riskLevel: "low",
-            nextNodeId: "end-resolved",
-            metricDelta: {
-              errorRate: -2.0,
-              p99LatencyMs: -45,
-              uptimeScore: 2.0,
-              revenueAtRiskUsd: -200,
-              activeConnections: -220,
-            },
-            scoreDelta: { diagnostics: 35, mitigation: 34, composure: 35, communication: 38 },
-            tags: ["systemic-guardrail", "blameless-rca", "verified-recovery"],
+            nextNodeId: "stage-4-mitigation",
+            metricDelta: { revenueAtRiskUsd: -16000 },
+            scoreDelta: { diagnostics: 12, mitigation: 14, composure: 12, communication: 14 },
+            tags: ["course-correction", "refunds-initiated"],
             isOptimal: true,
-            outcomeNote: "Blocking the slow command stopped a repeat, and the incident closed with nothing lost.",
+            outcomeNote: "Stopped double charges and queued automatic refunds for 184 shoppers.",
           },
           {
-            id: "c3-close-fast",
-            label: "Close the incident now and skip the safety block",
-            commandEquivalent: "statuspage resolve --skip-guardrail",
-            impactSummary: "Faster to wrap up, but the same kind of mistake could take payments down again.",
-            riskLevel: "medium",
-            nextNodeId: "end-resolved",
-            metricDelta: {
-              errorRate: -1.8,
-              p99LatencyMs: -25,
-              uptimeScore: 1.8,
-              revenueAtRiskUsd: -200,
-              activeConnections: -150,
-            },
-            scoreDelta: { diagnostics: 20, mitigation: 20, composure: 22, communication: 16 },
-            tags: ["fast-close", "missing-guardrail"],
+            id: "c3d-leave-off",
+            label: "Leave idempotency off until the sale ends and reconcile overnight",
+            commandEquivalent: "echo 'defer reconciliation to overnight batch'",
+            impactSummary:
+              "Allows thousands more double charges—triggers an emergency gateway shutoff.",
+            riskLevel: "high",
+            nextNodeId: "terminal-catastrophic",
+            metricDelta: { revenueAtRiskUsd: 65000 },
+            scoreDelta: { diagnostics: 0, mitigation: -20, composure: 0, communication: 0 },
+            tags: ["financial-integrity-breach"],
             isOptimal: false,
-            outcomeNote: "Closed cleanly, but skipping the Redis block leaves the door open for the same mistake later.",
+            outcomeNote:
+              "Leaving duplicate-payment checks off triggered an emergency gateway circuit trip.",
           },
         ],
       },
 
-      "end-resolved": {
-        id: "end-resolved",
+      "stage-4-mitigation": {
+        id: "stage-4-mitigation",
         stageIndex: 4,
+        title: "Immediate Mitigation",
+        subtitle:
+          "9:17 PM · Root cause is confirmed in v2.18.4. Time to restore checkout safely.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Rollback (rollout undo)",
+            analogy:
+              "Switching servers back to the last known good version (v2.18.3) in seconds—much safer than writing new code during an outage.",
+          },
+          {
+            term: "Thundering Herd",
+            analogy:
+              "When thousands of retrying apps or freshly restarted pods slam Redis at the exact same second, knocking it right back down.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "You know v2.18.4 caused the Redis freeze, and 14,000 queued payment retries are waiting.",
+          stakes:
+            "A clean rollback to v2.18.3 restores fast O(1) lookups without triggering a thundering herd.",
+          firstStep:
+            "Optionally check `curl -s envoy:9901/stats` to see the retry wave, then execute the safe rollback to v2.18.3.",
+        },
+        briefing: {
+          en: "Step 4: Immediate mitigation. You have confirmed release 2.18.4 caused the slow KEYS scan. Choose the safe rollback to version 2.18.3 to stop the Redis freeze without causing a thundering herd.",
+          hi: "चरण 4: तुरंत समाधान। अब पक्का है कि v2.18.4 में गड़बड़ है। थंडरिंग हर्ड से बचते हुए सुरक्षित रूप से v2.18.3 पर रोलबैक करें।",
+          kn: "ಹಂತ 4: ತಕ್ಷಣದ ಪರಿಹಾರ. v2.18.4 ದೋಷಕ್ಕೆ ಕಾರಣವೆಂದು ಖಚಿತವಾಗಿದೆ. ಸುರಕ್ಷಿತವಾಗಿ v2.18.3 ಗೆ ರೋಲ್‌ಬ್ಯಾಕ್ ಮಾಡಿ.",
+        },
+        guidedHint:
+          "Pick the rollback to v2.18.3 (`kubectl rollout undo deployment/checkout-api --to-revision=41`).",
+        metrics: {
+          errorRate: 36.2,
+          p99LatencyMs: 4180,
+          uptimeScore: 63.8,
+          revenueAtRiskUsd: 13800,
+          activeConnections: 9400,
+        },
+        logs: [
+          {
+            id: "l4-retry",
+            timestamp: "21:17:04.220",
+            service: "envoy-edge",
+            level: "WARN",
+            message:
+              "retry_budget_exceeded: 64% of inbound requests are client retries (threshold=20%)",
+            plain:
+              "Most incoming traffic is now phones retrying failed payments, creating a retry wave.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -s envoy:9901/stats",
+            aliases: ["envoy stats", "curl envoy"],
+            description: "Inspect how many queued retries are hitting the front-door proxy.",
+            output: [
+              "cluster.checkout_api.upstream_rq_retry: 14210",
+              "cluster.checkout_api.retry_ratio: 0.64 (64% retries)",
+              "NOTE: Rolling back to v2.18.3 restores O(1) EXISTS + retry jitter automatically.",
+            ],
+            unlocksClue: {
+              id: "clue-retry-wave",
+              label: "64% Traffic Is Client Retries",
+              detail:
+                "Rolling back to v2.18.3 restores both fast EXISTS lookups and retry jitter to smooth the wave.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "c4-rollback",
+            label: "Roll back checkout-api to v2.18.3 (revision 41)",
+            commandEquivalent:
+              "kubectl rollout undo deployment/checkout-api --to-revision=41",
+            impactSummary:
+              "Reverts the slow KEYS scan and restores retry jitter while keeping duplicate-payment protection intact.",
+            riskLevel: "low",
+            nextNodeId: "stage-5-verify",
+            metricDelta: {
+              errorRate: -35.8,
+              p99LatencyMs: -3960,
+              uptimeScore: 35.8,
+              revenueAtRiskUsd: -13500,
+              activeConnections: -7200,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 22, composure: 20, communication: 18 },
+            tags: ["safe-rollback", "zero-data-loss"],
+            isOptimal: true,
+            outcomeNote:
+              "Rollback to v2.18.3 eliminated the `KEYS *` storm in 18 seconds—Redis CPU dropped from 99% to 32%.",
+          },
+          {
+            id: "c4-restart-again",
+            label: "Force rolling restart of all pods while staying on v2.18.4",
+            commandEquivalent: "kubectl rollout restart deployment/checkout-api",
+            impactSummary:
+              "Keeps the buggy code running and slams Redis with a thundering herd of reconnects.",
+            riskLevel: "high",
+            nextNodeId: "terminal-degraded",
+            metricDelta: { errorRate: 10, p99LatencyMs: 1200, uptimeScore: -10 },
+            scoreDelta: { diagnostics: 2, mitigation: 2, composure: 4, communication: 6 },
+            tags: ["missed-rollback", "thundering-herd"],
+            isOptimal: false,
+            outcomeNote:
+              "Restarting without rolling back left v2.18.4 live; a senior engineer had to step in to roll back.",
+          },
+        ],
+      },
+
+      "stage-5-verify": {
+        id: "stage-5-verify",
+        stageIndex: 5,
+        title: "Verification & Guardrail",
+        subtitle:
+          "9:19 PM · Rollback finished! Error rate is down to 0.4% and latency is 220ms.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Health Endpoint",
+            analogy:
+              "A special URL (`/health`) that reports whether the payment server and its Redis pool are actually healthy after a fix.",
+          },
+          {
+            term: "Post-Mortem RCA",
+            analogy:
+              "A short, blame-free write-up explaining what broke, the root cause, and the permanent guardrail added so it never happens again.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Checkout is back on v2.18.3 and error rates have dropped below 1%.",
+          stakes:
+            "Never mark an incident fixed without verifying `/health` and blocking `KEYS` in Redis so future code can't break checkout again.",
+          firstStep:
+            "Run `curl -s http://checkout-api:8080/health`, then lock down `KEYS` in Redis and submit the Post-Mortem RCA.",
+        },
+        briefing: {
+          en: "Step 5: Verification and guardrail. The rollback to 2.18.3 worked and errors are below 1 percent. Run curl -s http://checkout-api:8080/health to verify the service, then block the KEYS command in Redis and close with a post-mortem summary.",
+          hi: "चरण 5: सत्यापन और सुरक्षा नियम। रोलबैक सफल रहा और एरर 1 प्रतिशत से कम हैं। `curl -s http://checkout-api:8080/health` चलाकर जांचें, Redis में `KEYS` ब्लॉक करें और पोस्ट-मॉर्टम पूरा करें।",
+          kn: "ಹಂತ 5: ಪರಿಶೀಲನೆ ಮತ್ತು ಸುರಕ್ಷತೆ. ರೋಲ್‌ಬ್ಯಾಕ್ ಯಶಸ್ವಿಯಾಗಿದೆ. `curl -s http://checkout-api:8080/health` ರನ್ ಮಾಡಿ, Redis ನಲ್ಲಿ `KEYS` ಬ್ಲಾಕ್ ಮಾಡಿ ಮತ್ತು ಪೋಸ್ಟ್-ಮಾರ್ಟಮ್ ಸಲ್ಲಿಸಿ.",
+        },
+        guidedHint:
+          "Run `curl -s http://checkout-api:8080/health`, then choose the option that locks down Redis `KEYS` and submits the RCA.",
+        metrics: {
+          errorRate: 0.4,
+          p99LatencyMs: 220,
+          uptimeScore: 99.6,
+          revenueAtRiskUsd: 300,
+          activeConnections: 2200,
+        },
+        logs: [
+          {
+            id: "l5-ok",
+            timestamp: "21:19:03.110",
+            service: "checkout-api-7f9b",
+            level: "INFO",
+            message:
+              "rollout complete: v2.18.3 active; redis_pool=42/500; p99_latency=220ms",
+            plain:
+              "The rollback succeeded: checkout is using only 42 of 500 Redis lanes and responding in 220ms.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -s http://checkout-api:8080/health",
+            aliases: ["curl health", "curl -I https://api.finpulse.in/v1/health/upi"],
+            description: "Call the health endpoint to confirm checkout and Redis are healthy.",
+            output: [
+              '{"status":"ok","version":"v2.18.3","redis_pool":"42/500","waiters":0,"p99_ms":218}',
+              "HTTP/1.1 200 OK — End-to-end UPI checkout verified healthy.",
+            ],
+            unlocksClue: {
+              id: "clue-health-verified",
+              label: "Health Endpoint Verified (200 OK)",
+              detail:
+                "v2.18.3 is live with 0 Redis waiters, 42/500 pool usage, and 218ms p99 latency.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "c5-lock-acl-rca",
+            label: "Block `KEYS` in Redis ACL & submit Post-Mortem RCA",
+            commandEquivalent:
+              "redis-cli ACL SETUSER app -keys +exists && statuspage resolve --rca",
+            impactSummary:
+              "Permanently prevents slow `KEYS` scans in production and documents the fix for the team.",
+            riskLevel: "low",
+            nextNodeId: "terminal-resolved",
+            metricDelta: {
+              errorRate: -0.2,
+              p99LatencyMs: -2,
+              uptimeScore: 0.2,
+              revenueAtRiskUsd: -300,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 18, communication: 24 },
+            tags: ["health-verified", "systemic-guardrail", "blameless-rca"],
+            isOptimal: true,
+            outcomeNote:
+              "Locked down Redis `KEYS` via ACL and closed the incident with a clear post-mortem RCA.",
+          },
+          {
+            id: "c5-close-no-guardrail",
+            label: "Close the incident right away without blocking `KEYS` in Redis",
+            commandEquivalent: "statuspage resolve --skip-guardrail",
+            impactSummary:
+              "Closes the ticket faster, but another developer could accidentally ship `KEYS *` next week.",
+            riskLevel: "medium",
+            nextNodeId: "terminal-degraded",
+            metricDelta: { errorRate: -0.1, revenueAtRiskUsd: -300 },
+            scoreDelta: { diagnostics: 10, mitigation: 10, composure: 12, communication: 8 },
+            tags: ["skipped-guardrail"],
+            isOptimal: false,
+            outcomeNote:
+              "Incident closed, but skipping the Redis ACL guardrail left the same regression risk open.",
+          },
+        ],
+      },
+
+      "terminal-resolved": {
+        id: "terminal-resolved",
+        stageIndex: 5,
         title: "Fixed — payments are back to normal",
-        subtitle: "Incident closed. Failures at 0.2% and nobody was charged twice.",
+        subtitle: "Incident closed cleanly. Error rate 0.2% and zero duplicate UPI charges.",
         timeBudgetSec: 0,
         briefing: {
-          en: "Outstanding composure! Checkout SLA is back to 99.8 percent with zero ledger discrepancies. Generating your Gemini evaluation and Decision Replay scorecard now.",
-          hi: "शानदार प्रदर्शन! चेकआउट SLA 99.8 प्रतिशत पर वापस आ गया है और कोई डेटा त्रुटि नहीं है। अब आपका Gemini मूल्यांकन और डिसीजन रीप्ले स्कोरकार्ड तैयार हो रहा है।",
-          kn: "ಅದ್ಭುತ ಕಾರ್ಯಕ್ಷಮತೆ! ಚೆಕ್‌ಔಟ್ SLA ಶೇಕಡಾ 99.8 ಕ್ಕೆ ಮರಳಿದೆ ಮತ್ತು ಯಾವುದೇ ದತ್ತಾಂಶ ದೋಷವಿಲ್ಲ. ನಿಮ್ಮ Gemini ಮೌಲ್ಯಮಾಪನ ಮತ್ತು ಡಿಸಿಷನ್ ರೀಪ್ಲೇ ಸ್ಕೋರ್‌ಕಾರ್ಡ್ ಸಿದ್ಧವಾಗುತ್ತಿದೆ.",
+          en: "Outstanding work! You completed all 5 steps cleanly: triaged pods and Postgres, isolated the Redis KEYS bottleneck, verified the git diff, rolled back to 2.18.3, and locked down the guardrail. Open your scorecard to review your report.",
+          hi: "शानदार काम! आपने सभी 5 चरण सफलतापूर्वक पूरे किए और पेमेंट सेवा को बिना किसी डेटा नुकसान के ठीक कर दिया।",
+          kn: "ಅದ್ಭುತ ಕೆಲಸ! ನೀವು ಎಲ್ಲಾ 5 ಹಂತಗಳನ್ನು ಯಶಸ್ವಿಯಾಗಿ ಪೂರ್ಣಗೊಳಿಸಿ UPI ಪಾವತಿಗಳನ್ನು ಸರಿಪಡಿಸಿದ್ದೀರಿ.",
         },
         guidedHint: "Open your scorecard to read the review and copy your lab report.",
         metrics: {
           errorRate: 0.2,
-          p99LatencyMs: 195,
+          p99LatencyMs: 218,
           uptimeScore: 99.8,
           revenueAtRiskUsd: 0,
-          activeConnections: 1460,
+          activeConnections: 1950,
         },
         logs: [
           {
-            id: "l-end-res",
-            timestamp: "21:20:04.000",
+            id: "l-end-ok",
+            timestamp: "21:20:00.000",
             service: "incident-commander",
             level: "INFO",
-            message: "INC-PAY-409 RESOLVED — SLA 99.8%, zero duplicate settlements, Redis ACL hardened.",
-            plain: "The incident is closed: payments are healthy and nobody was charged twice.",
+            message:
+              "INC-PAY-409 RESOLVED — SLA 99.8%, zero duplicate settlements, Redis ACL hardened.",
+            plain:
+              "The incident is closed: payments are healthy and nobody was charged twice.",
             highlight: true,
           },
         ],
@@ -849,39 +1107,41 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           status: "RESOLVED",
           headline: "Fixed with no one charged twice",
           summary:
-            "You found the slow lookup in the latest update, calmed the retry flood, and protected customers' money.",
+            "You ruled out Postgres, found the slow `KEYS` scan in v2.18.4, rolled back cleanly to v2.18.3, verified `/health`, and blocked `KEYS` in Redis.",
           postmortemKeyTakeaway:
-            "Check slow-query logs and recent code changes before restarting servers, and block risky Redis commands for good.",
+            "Always inspect slowlogs and recent diffs before restarting pods, and enforce command guardrails at the Redis ACL boundary.",
         },
       },
 
-      "end-degraded": {
-        id: "end-degraded",
-        stageIndex: 4,
+      "terminal-degraded": {
+        id: "terminal-degraded",
+        stageIndex: 5,
         title: "Fixed, with some side effects",
-        subtitle: "Payments are back, but an earlier choice caused extra downtime or cleanup.",
+        subtitle: "Payments are restored, but an earlier misstep or skipped guardrail left gaps.",
         timeBudgetSec: 0,
         briefing: {
-          en: "The outage is contained, though secondary blast radius extended customer impact. Let's review your decision trace in the Gemini Decision Replay.",
-          hi: "आउटेज नियंत्रित हो गया है, लेकिन अतिरिक्त प्रभाव के कारण रिकवरी धीमी रही। आइए Gemini डिसीजन रीप्ले में आपके निर्णयों की समीक्षा करें।",
-          kn: "ಅವಘಡ ನಿಯಂತ್ರಣಕ್ಕೆ ಬಂದಿದೆ, ಆದರೆ ಹೆಚ್ಚುವರಿ ಪರಿಣಾಮದಿಂದ ಚೇತರಿಕೆ ನಿಧಾನವಾಯಿತು. Gemini ಡಿಸಿಷನ್ ರೀಪ್ಲೇಯಲ್ಲಿ ನಿಮ್ಮ ನಿರ್ಧಾರಗಳನ್ನು ಪರಿಶೀಲಿಸೋಣ.",
+          en: "Checkout is back online, though an earlier misstep or skipped guardrail increased recovery impact. Open your scorecard to review each step.",
+          hi: "चेकआउट वापस चालू है, लेकिन कुछ कदमों में सुधार की गुंजाइश है। अपना स्कोरकार्ड देखें।",
+          kn: "ಚೆಕ್‌ಔಟ್ ಮತ್ತೆ ಕಾರ್ಯನಿರ್ವಹಿಸುತ್ತಿದೆ, ಆದರೆ ಕೆಲವು ಹಂತಗಳನ್ನು ಇನ್ನಷ್ಟು ಸುರಕ್ಷಿತವಾಗಿ ಮಾಡಬಹುದಿತ್ತು.",
         },
-        guidedHint: "Open your scorecard to see which clues would have avoided the side effects.",
+        guidedHint: "Open your scorecard to see which clues and guardrails would have helped.",
         metrics: {
-          errorRate: 4.4,
-          p99LatencyMs: 620,
-          uptimeScore: 92.6,
-          revenueAtRiskUsd: 2200,
-          activeConnections: 1780,
+          errorRate: 2.1,
+          p99LatencyMs: 640,
+          uptimeScore: 94.0,
+          revenueAtRiskUsd: 1200,
+          activeConnections: 3900,
         },
         logs: [
           {
             id: "l-end-deg",
-            timestamp: "21:21:18.000",
+            timestamp: "21:21:00.000",
             service: "incident-commander",
             level: "WARN",
-            message: "INC-PAY-409 CONTAINED (DEGRADED) — follow-up reconciliation & postmortem required.",
-            plain: "Payments work again, but some cleanup and a write-up are still needed.",
+            message:
+              "INC-PAY-409 CONTAINED (DEGRADED) — follow-up guardrail & postmortem required.",
+            plain:
+              "Payments work again, but follow-up cleanup and permanent guardrails are still needed.",
             highlight: true,
           },
         ],
@@ -891,39 +1151,42 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           status: "DEGRADED",
           headline: "Payments restored, with side effects",
           summary:
-            "You got checkout working again, but an earlier wrong guess or shortcut caused avoidable downtime or cleanup.",
+            "Checkout recovered, but a risky action or skipped Redis guardrail extended the incident or left a repeat risk.",
           postmortemKeyTakeaway:
-            "Check the numbers (`pg_stat_activity`, `redis-cli`) before switching databases or turning off safety checks.",
+            "Roll back verified regressions quickly and always lock in the Redis ACL guardrail before closing.",
         },
       },
 
-      "end-catastrophic": {
-        id: "end-catastrophic",
-        stageIndex: 4,
-        title: "Things got much worse — payments halted",
-        subtitle: "The payment gateway was shut off to protect customers' money.",
+      "terminal-catastrophic": {
+        id: "terminal-catastrophic",
+        stageIndex: 5,
+        title: "Payments halted to protect customers",
+        subtitle: "Emergency shutoff engaged after live payment records were wiped or bypassed.",
         timeBudgetSec: 0,
         briefing: {
-          en: "Emergency kill-switch engaged. Destructive remediation caused data integrity loss and escalated to executive leadership. Generating your Decision Replay for postmortem coaching.",
-          hi: "आपातकालीन किल-स्विच सक्रिय हो गया है। डेटा क्षति के कारण घटना एस्केलेट हो गई। पोस्टमॉर्टम कोचिंग के लिए आपका डिसीजन रीप्ले तैयार हो रहा है।",
-          kn: "ತುರ್ತು ಕಿಲ್-ಸ್ವಿಚ್ ಸಕ್ರಿಯಗೊಂಡಿದೆ. ದತ್ತಾಂಶ ಹಾನಿಯಿಂದ ಅವಘಡ ಉಲ್ಬಣಗೊಂಡಿದೆ. ಪೋಸ್ಟ್‌ಮಾರ್ಟಂ ವಿಶ್ಲೇಷಣೆಗಾಗಿ ನಿಮ್ಮ ಡಿಸಿಷನ್ ರೀಪ್ಲೇ ಸಿದ್ಧವಾಗುತ್ತಿದೆ.",
+          en: "Emergency halt triggered. Running FLUSHALL or leaving duplicate-payment checks disabled during peak traffic risks charging thousands of shoppers twice. Open the replay to review the safe path.",
+          hi: "आपातकालीन रोक लगाई गई। `FLUSHALL` चलाने या सुरक्षा जांच बंद छोड़ने से ग्राहकों से दो बार पैसे कटने का खतरा बढ़ गया।",
+          kn: "ತುರ್ತು ತಡೆ ಹೇರಲಾಗಿದೆ. `FLUSHALL` ಅಥವಾ ಸುರಕ್ಷತಾ ಪರಿಶೀಲನೆ ನಿಲ್ಲಿಸುವುದರಿಂದ ಡಬಲ್ ಚಾರ್ಜ್ ಅಪಾಯ ಹೆಚ್ಚಾಯಿತು.",
         },
-        guidedHint: "Open the replay to see why a destructive command or disabled safety check made things worse.",
+        guidedHint:
+          "Open the replay to see why a destructive command caused escalation.",
         metrics: {
-          errorRate: 81.2,
-          p99LatencyMs: 7850,
-          uptimeScore: 18.8,
-          revenueAtRiskUsd: 64000,
-          activeConnections: 10000,
+          errorRate: 100,
+          p99LatencyMs: 0,
+          uptimeScore: 0,
+          revenueAtRiskUsd: 88000,
+          activeConnections: 200,
         },
         logs: [
           {
             id: "l-end-cat",
-            timestamp: "21:18:45.000",
-            service: "risk-killswitch",
+            timestamp: "21:18:30.000",
+            service: "payment-circuit",
             level: "CRITICAL",
-            message: "EMERGENCY CIRCUIT OPEN: checkout gateway halted due to duplicate settlement breach",
-            plain: "The gateway was shut off as an emergency because of the double charges.",
+            message:
+              "EMERGENCY CIRCUIT OPEN: checkout gateway halted due to duplicate settlement breach",
+            plain:
+              "The payment gateway was shut off as an emergency to stop more double charges.",
             highlight: true,
           },
         ],
@@ -931,11 +1194,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [],
         terminalNode: {
           status: "CATASTROPHIC",
-          headline: "Payments shut off as an emergency",
+          headline: "Emergency gateway halt triggered",
           summary:
-            "A destructive action or an unprotected shortcut broke payment records during peak traffic.",
+            "Wiping Redis or leaving idempotency disabled during a retry wave broke payment safety.",
           postmortemKeyTakeaway:
-            "Never wipe live payment data or leave duplicate protection off during retries. Undo the change and slow traffic instead.",
+            "Never run `FLUSHALL` on live financial state—always roll back the buggy release instead.",
         },
       },
     },
@@ -945,35 +1208,64 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
     id: "auth-502",
     code: "INC-AUTH-502",
     title: "Login Failures After Security Key Update",
-    companyContext: "CloudMesh Identity — login servers across regions",
+    companyContext: "CloudMesh Identity — Mumbai edge & global login servers",
     difficulty: "P1 Critical",
-    estimatedMinutes: 4,
+    estimatedMinutes: 5,
+    totalSteps: 5,
     stack: ["API Gateway", "JWKS CDN", "Node.js Auth", "Vault KMS"],
     concepts: [
-      { term: "JWT", analogy: "A digital login pass your browser shows after you sign in, so servers don't ask for your password again." },
-      { term: "JWKS", analogy: "The public list of valid security keys that servers check to decide whether a login pass is real." },
-      { term: "CDN Edge Cache", analogy: "Local copies of that key list stored near users (for example in Mumbai) so lookups are fast. If the copy is old, new passes look fake." },
+      {
+        term: "JWT",
+        analogy:
+          "A digital login pass your browser shows after signing in.",
+      },
+      {
+        term: "JWKS",
+        analogy:
+          "The public list of valid security keys servers check.",
+      },
+      {
+        term: "CDN Edge Cache",
+        analogy:
+          "Local copies of that key list stored near users in Mumbai.",
+      },
     ],
     startNodeId: "auth-stage-1",
     nodes: {
       "auth-stage-1": {
         id: "auth-stage-1",
         stageIndex: 1,
-        title: "Many users suddenly get logged out",
-        subtitle: "2:02 PM · A key change finished 3 minutes ago. 41% of users have been signed out.",
+        title: "Triage Edge Errors",
+        subtitle:
+          "2:02 PM · A scheduled security key update finished 3 minutes ago. 41% of Mumbai users are suddenly logged out.",
         timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "HTTP 401 Unauthorized",
+            analogy:
+              "The server's way of saying 'I don't recognize your login pass.' Apps immediately kick users back to the login screen.",
+          },
+          {
+            term: "Edge Gateway (BOM)",
+            analogy:
+              "The front-door server closest to users in Mumbai (`bom`) that checks every login pass before letting requests through.",
+          },
+        ],
         plainBrief: {
-          situation: "About 41% of users were suddenly logged out and see 401 errors, right after a security key change.",
-          stakes: "Changing keys again before finding the cause would make logins fail for even more people.",
-          firstStep: "Run `curl -s https://auth.cloudmesh.io/.well-known/jwks.json` and `vault read transit/keys/jwt-prod` to compare the keys in the cache and in the vault.",
+          situation:
+            "41% of users in Mumbai are getting kicked out with HTTP 401 errors right after a security key update.",
+          stakes:
+            "Rotating keys a third time before checking the error will log out even more users.",
+          firstStep:
+            "Run `curl -I https://api.cloudmesh.io/v1/profile` to see the exact 401 error message returned by the Mumbai edge gateway.",
         },
         briefing: {
-          en: "The situation: about 41 percent of users were suddenly logged out right after a security key change. The stakes: changing keys again before finding the cause would make logins fail for even more people. Your first step: run the curl command on the JWKS file and vault read, to compare the keys in the cache and in the vault.",
-          hi: "P1 ऑथ घटना! JWT की रोटेशन के तुरंत बाद मुंबई एज पर 41 प्रतिशत अनुरोध 401 एरर दे रहे हैं। दोबारा की बदलने से पहले JWKS कैश और किड (kid) की जांच करें।",
-          kn: "P1 ದೃಢೀಕರಣ ಅವಘಡ! JWT ಕೀ ಬದಲಾವಣೆಯ ನಂತರ ಮುಂಬೈ ಎಡ್ಜ್‌ನಲ್ಲಿ ಶೇಕಡಾ 41 ವಿನಂತಿಗಳು 401 ದೋಷ ನೀಡುತ್ತಿವೆ. ಕೀ ಮರು-ಬದಲಾಯಿಸುವ ಮೊದಲು JWKS ಕ್ಯಾಶ್ ಪರಿಶೀಲಿಸಿ.",
+          en: "Step 1: Triage edge errors. Right after a security key update, 41 percent of users in Mumbai started getting 401 unauthorized errors. Run curl -I https://api.cloudmesh.io/v1/profile to inspect the exact rejection reason from the Mumbai edge gateway.",
+          hi: "चरण 1: एज एरर ट्राइएज। सिक्योरिटी की अपडेट के बाद मुंबई में 41 प्रतिशत यूज़र्स को 401 एरर आ रहा है। `curl -I https://api.cloudmesh.io/v1/profile` चलाकर सटीक कारण देखें।",
+          kn: "ಹಂತ 1: ಎಡ್ಜ್ ದೋಷ ಪರಿಶೀಲನೆ. ಸೆಕ್ಯುರಿಟಿ ಕೀ ಬದಲಾವಣೆಯ ನಂತರ ಮುಂಬೈನಲ್ಲಿ ಶೇಕಡಾ 41 ಬಳಕೆದಾರರಿಗೆ 401 ದೋಷ ಬರುತ್ತಿದೆ. `curl -I https://api.cloudmesh.io/v1/profile` ರನ್ ಮಾಡಿ ನೋಡಿ.",
         },
         guidedHint:
-          "Run `curl -s https://auth.cloudmesh.io/.well-known/jwks.json` and `vault read transit/keys/jwt-prod` to compare which keys each side knows about.",
+          "Run `curl -I https://api.cloudmesh.io/v1/profile` in the terminal—notice it complains about `unknown kid 'key-2026-11-v2'`.",
         metrics: {
           errorRate: 41.2,
           p99LatencyMs: 680,
@@ -987,8 +1279,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             timestamp: "14:02:11.040",
             service: "edge-gateway-bom",
             level: "ERROR",
-            message: "jwt.Verify failed: unknown kid='key-2026-11-v2' (cached JWKS only contains ['key-2026-10-v1'])",
-            plain: "A login pass was signed with a new key (v2), but this server only knows the old key (v1), so it rejects the pass with a 401 error.",
+            message:
+              "jwt.Verify failed: unknown kid='key-2026-11-v2' (cached JWKS only contains ['key-2026-10-v1'])",
+            plain:
+              "A login pass was signed with the new key (v2), but the Mumbai gateway only knows the old key (v1), so it rejects the user with 401.",
             highlight: true,
           },
           {
@@ -997,189 +1291,551 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             service: "auth-signer-02",
             level: "INFO",
             message: "signed 18,400 tokens with active_kid='key-2026-11-v2'",
-            plain: "The login server is already using the new key (v2) for every new login.",
+            plain:
+              "The login server is already signing all new login passes with the new key (v2).",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -I https://api.cloudmesh.io/v1/profile",
+            aliases: ["curl profile", "curl -I https://api.cloudmesh.io"],
+            description: "Send a test request to the Mumbai edge gateway to see the 401 error headers.",
+            output: [
+              "HTTP/2 401 Unauthorized",
+              "x-edge-pop: bom-01 (Mumbai)",
+              'www-authenticate: Bearer error="invalid_token", error_description="unknown kid key-2026-11-v2"',
+              "NOTE: The Mumbai gateway does not recognize the new v2 key ID.",
+            ],
+            unlocksClue: {
+              id: "clue-bom-401",
+              label: "Mumbai Gateway Rejecting New Key (v2)",
+              detail:
+                "bom-01 returns 401 because it doesn't recognize key ID `key-2026-11-v2`.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "a1-compare-keys",
+            label: "Compare the active signing key in Vault against the public key list",
+            commandEquivalent: "echo 'comparing vault signing keys vs public jwks'",
+            impactSummary:
+              "Moves to Step 2 to check whether Vault or the public key list is missing v2.",
+            riskLevel: "low",
+            nextNodeId: "auth-stage-2",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["triage-first", "401-isolated"],
+            isOptimal: true,
+            outcomeNote:
+              "Confirmed the 401 is an unknown key ID (`v2`) at the Mumbai edge—moving to compare Vault and JWKS.",
           },
           {
-            id: "a1-3",
-            timestamp: "14:02:14.120",
+            id: "a1-rotate-v3",
+            label: "Force an emergency third key rotation (v3) in Vault right now",
+            commandEquivalent: "vault write -f transit/keys/jwt-prod/rotate",
+            impactSummary:
+              "Makes the mismatch worse because edge servers still haven't received v2 yet.",
+            riskLevel: "high",
+            nextNodeId: "auth-terminal-degraded",
+            metricDelta: { errorRate: 28.0, uptimeScore: -28.0, revenueAtRiskUsd: 11000 },
+            scoreDelta: { diagnostics: 2, mitigation: 0, composure: 4, communication: 6 },
+            tags: ["premature-key-rotation"],
+            isOptimal: false,
+            outcomeNote:
+              "Rotating to v3 before checking why v2 wasn't recognized broke even more active sessions.",
+          },
+        ],
+      },
+
+      "auth-stage-2": {
+        id: "auth-stage-2",
+        stageIndex: 2,
+        title: "Compare Signing Key vs. Public List",
+        subtitle:
+          "2:03 PM · Check which keys Vault is using and which keys the public JWKS file is actually serving.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "JWT",
+            analogy:
+              "A digital login pass your browser shows on every request after signing in, so you don't have to re-enter your password.",
+          },
+          {
+            term: "JWKS",
+            analogy:
+              "The public list of valid security keys (`jwks.json`) that servers check to confirm a login pass is real.",
+          },
+          {
+            term: "Key ID (kid)",
+            analogy:
+              "A short label (like `v1` or `v2`) stamped on each login pass telling the server which public key verifies it.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "The login server is stamping new passes with `v2`, but the Mumbai gateway says `v2` is unknown.",
+          stakes:
+            "We need to see whether the main auth server forgot to publish `v2`, or if something in between is hiding it.",
+          firstStep:
+            "Run both `vault read transit/keys/jwt-prod` and `curl -s https://auth.cloudmesh.io/.well-known/jwks.json`.",
+        },
+        briefing: {
+          en: "Step 2: Compare the signing key against the public key list. Run vault read transit/keys/jwt-prod and curl -s https://auth.cloudmesh.io/.well-known/jwks.json to see which key IDs each side has.",
+          hi: "चरण 2: साइनिंग की और पब्लिक लिस्ट की तुलना। `vault read transit/keys/jwt-prod` और `curl -s https://auth.cloudmesh.io/.well-known/jwks.json` चलाकर देखें कि कौन सी की गायब है।",
+          kn: "ಹಂತ 2: ಸೈನಿಂಗ್ ಕೀ ಮತ್ತು ಪಬ್ಲಿಕ್ ಲಿಸ್ಟ್ ಹೋಲಿಸಿ. `vault read transit/keys/jwt-prod` ಮತ್ತು `curl -s https://auth.cloudmesh.io/.well-known/jwks.json` ರನ್ ಮಾಡಿ ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run both commands in the terminal: Vault has `v1` and `v2`, but the public JWKS response only shows `v1`!",
+        metrics: {
+          errorRate: 41.2,
+          p99LatencyMs: 680,
+          uptimeScore: 58.8,
+          revenueAtRiskUsd: 8900,
+          activeConnections: 6420,
+        },
+        logs: [
+          {
+            id: "a2-1",
+            timestamp: "14:03:04.100",
+            service: "auth-origin-01",
+            level: "INFO",
+            message:
+              "origin /.well-known/jwks.json publishing kids=['key-2026-10-v1','key-2026-11-v2']",
+            plain:
+              "The main auth server actually has both v1 and v2 ready—so why are edge servers only seeing v1?",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "vault read transit/keys/jwt-prod",
+            aliases: ["vault read"],
+            description: "Check which signing keys are active inside Vault.",
+            output: [
+              "latest_version: 2",
+              "active_signing_kid: key-2026-11-v2",
+              "min_decryption_version: 1 (v1 tokens still valid)",
+              "origin_jwks_status: publishing BOTH v1 and v2",
+            ],
+            unlocksClue: {
+              id: "clue-vault-dual",
+              label: "Vault & Origin Have Both v1 and v2",
+              detail:
+                "The main auth server is already publishing both v1 and v2—the origin is NOT broken.",
+            },
+          },
+          {
+            command: "curl -s https://auth.cloudmesh.io/.well-known/jwks.json",
+            aliases: ["curl jwks"],
+            description: "Fetch the public JWKS key list that edge servers receive.",
+            output: [
+              '{ "keys": [ { "kid": "key-2026-10-v1", "kty": "RSA", "use": "sig" } ] }',
+              "WARNING: Only `key-2026-10-v1` is returned! `key-2026-11-v2` is missing from this response.",
+            ],
+            unlocksClue: {
+              id: "clue-jwks-stale",
+              label: "Public JWKS Missing v2 Key",
+              detail:
+                "Requests to `/.well-known/jwks.json` only return v1 even though origin publishes v1 + v2.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "a2-check-headers",
+            label: "Inspect the HTTP cache headers on `jwks.json` to see what's holding the old copy",
+            commandEquivalent: "echo 'inspecting CDN cache headers on jwks.json'",
+            impactSummary:
+              "Moves to Step 3 to check if a CDN edge cache is serving an outdated copy of the key list.",
+            riskLevel: "low",
+            nextNodeId: "auth-stage-3",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["jwks-mismatch-found"],
+            isOptimal: true,
+            outcomeNote:
+              "Great deduction: origin has both keys, but the public URL only returns v1—time to inspect cache headers.",
+          },
+          {
+            id: "a2-restart-auth",
+            label: "Restart the auth-origin servers to force them to re-publish JWKS",
+            commandEquivalent: "kubectl rollout restart deployment/auth-origin",
+            impactSummary:
+              "Origin already publishes both keys, so restarting it won't change what the CDN serves.",
+            riskLevel: "medium",
+            nextNodeId: "auth-stage-3",
+            metricDelta: { errorRate: 4.0, p99LatencyMs: 220, uptimeScore: -4.0 },
+            scoreDelta: { diagnostics: 6, mitigation: 6, composure: 8, communication: 8 },
+            tags: ["unnecessary-restart"],
+            isOptimal: false,
+            outcomeNote:
+              "Origin restarted fine, but edge gateways still only see v1—the stale copy is in the cache layer.",
+          },
+        ],
+      },
+
+      "auth-stage-3": {
+        id: "auth-stage-3",
+        stageIndex: 3,
+        title: "Inspect Cache Headers",
+        subtitle:
+          "2:04 PM · Origin has both keys, yet users only get `v1`. Check the CDN response headers.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "CDN",
+            analogy:
+              "A network of local servers near users (like in Mumbai) that save copies of files so they load quickly without calling the main server.",
+          },
+          {
+            term: "X-Cache: HIT",
+            analogy:
+              "A header proving the CDN handed back a saved old copy instead of asking the main auth server for the fresh list.",
+          },
+          {
+            term: "TTL (max-age)",
+            analogy:
+              "How many seconds the CDN is allowed to keep a saved copy before checking for updates. `max-age=86400` means 24 full hours!",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Something between the origin server and the Mumbai gateway is serving an outdated copy of `jwks.json`.",
+          stakes:
+            "If the cache TTL is 24 hours, 41% of users would stay locked out all day unless we intervene.",
+          firstStep:
+            "Run `curl -sI https://auth.cloudmesh.io/.well-known/jwks.json` to inspect `X-Cache` and `Cache-Control`.",
+        },
+        briefing: {
+          en: "Step 3: Inspect cache headers. Run curl -sI https://auth.cloudmesh.io/.well-known/jwks.json to check X-Cache and Cache-Control so you can see why the CDN is holding onto the old key list.",
+          hi: "चरण 3: कैश हेडर जांच। `curl -sI https://auth.cloudmesh.io/.well-known/jwks.json` चलाकर `X-Cache` और `Cache-Control` देखें।",
+          kn: "ಹಂತ 3: ಕ್ಯಾಶ್ ಹೆಡರ್ ಪರಿಶೀಲನೆ. `curl -sI https://auth.cloudmesh.io/.well-known/jwks.json` ರನ್ ಮಾಡಿ `X-Cache` ಮತ್ತು `Cache-Control` ನೋಡಿ.",
+        },
+        guidedHint:
+          "Run `curl -sI https://auth.cloudmesh.io/.well-known/jwks.json`—look for `X-Cache: HIT` and `max-age=86400` (24 hours).",
+        metrics: {
+          errorRate: 41.2,
+          p99LatencyMs: 680,
+          uptimeScore: 58.8,
+          revenueAtRiskUsd: 8900,
+          activeConnections: 6420,
+        },
+        logs: [
+          {
+            id: "a3-1",
+            timestamp: "14:04:01.120",
             service: "cdn-edge-bom",
             level: "WARN",
-            message: "HIT /.well-known/jwks.json age=3120s cache-control='public, max-age=86400'",
-            plain: "This edge server is handing out a saved copy of the key list that is almost an hour old and may keep it for 24 hours.",
+            message:
+              "HIT /.well-known/jwks.json age=3120s cache-control='public, max-age=86400'",
+            plain:
+              "The Mumbai CDN server handed out a saved copy that is 52 minutes old and configured to stay cached for 24 hours.",
+            highlight: true,
+          },
+        ],
+        availableCommands: [
+          {
+            command: "curl -sI https://auth.cloudmesh.io/.well-known/jwks.json",
+            aliases: ["curl -I https://auth.cloudmesh.io/.well-known/jwks.json", "curl headers"],
+            description: "Inspect CDN cache headers (`X-Cache`, `Age`, and `Cache-Control`).",
+            output: [
+              "HTTP/2 200 OK",
+              "x-cache: HIT from cdn-edge-bom",
+              "age: 3120",
+              "cache-control: public, max-age=86400",
+              "WARNING: CDN cached the old v1-only key list for 86,400 seconds (24 hours)!",
+            ],
+            unlocksClue: {
+              id: "clue-cdn-ttl",
+              label: "24h CDN Cache (`X-Cache: HIT`, `max-age=86400`)",
+              detail:
+                "The CDN is serving a stale 24-hour cached copy of `jwks.json`, hiding the new v2 key.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "a3-plan-purge",
+            label: "Root cause confirmed — prepare global CDN purge & lower TTL",
+            commandEquivalent: "cdnctl status /.well-known/jwks.json",
+            impactSummary:
+              "Moves to Step 4 to clear the stale copy across all edge locations and shorten the cache time.",
+            riskLevel: "low",
+            nextNodeId: "auth-stage-4",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 20, mitigation: 18, composure: 18, communication: 18 },
+            tags: ["cache-header-verified"],
+            isOptimal: true,
+            outcomeNote:
+              "Root cause pinned down: `X-Cache: HIT` with a 24-hour `max-age=86400` is hiding key v2.",
+          },
+          {
+            id: "a3-wait-ttl",
+            label: "Wait for the 24-hour CDN cache to expire on its own",
+            commandEquivalent: "echo 'waiting 23 hours for TTL expiry'",
+            impactSummary:
+              "Leaves 41% of users locked out for almost a full day—unacceptable outage.",
+            riskLevel: "high",
+            nextNodeId: "auth-terminal-degraded",
+            metricDelta: { errorRate: 15, revenueAtRiskUsd: 25000 },
+            scoreDelta: { diagnostics: 4, mitigation: 0, composure: 4, communication: 4 },
+            tags: ["missed-purge"],
+            isOptimal: false,
+            outcomeNote:
+              "Waiting on a 24-hour TTL wasn't viable; an on-call lead had to step in and purge the CDN.",
+          },
+        ],
+      },
+
+      "auth-stage-4": {
+        id: "auth-stage-4",
+        stageIndex: 4,
+        title: "Purge CDN & Lower TTL",
+        subtitle:
+          "2:05 PM · All 12 global edge regions are caching stale `jwks.json`. Time to apply the fix.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Cache Purge",
+            analogy:
+              "Telling every CDN server to throw away its old saved copy right now and fetch the fresh key list from the main server.",
+          },
+          {
+            term: "Zero-Downtime Key Rotation",
+            analogy:
+              "Publishing both old and new public keys *before* switching, so nobody's login pass ever gets rejected during an update.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "Every edge POP is holding the old v1-only key list for 24 hours.",
+          stakes:
+            "Purging the CDN path and setting `max-age=60` restores both v1 and v2 in seconds with zero forced logouts.",
+          firstStep:
+            "Execute the CDN purge + TTL reduction fix below (or check `cdnctl status --pops=all` first).",
+        },
+        briefing: {
+          en: "Step 4: Purge CDN and lower TTL. Select the fix that purges the JWKS path globally and lowers Cache-Control max-age to 60 seconds so every region gets both v1 and v2 immediately.",
+          hi: "चरण 4: CDN पर्ज और TTL कम करें। ग्लोबल CDN पर्ज चुनें और `max-age=60` सेट करें ताकि सभी रीजन में दोनों की तुरंत पहुंचें।",
+          kn: "ಹಂತ 4: CDN ಪರ್ಜ್ ಮತ್ತು TTL ಕಡಿಮೆ ಮಾಡಿ. ಜಾಗತಿಕವಾಗಿ CDN ಪರ್ಜ್ ಮಾಡಿ `max-age=60` ಸೆಟ್ ಮಾಡಿ.",
+        },
+        guidedHint:
+          "Pick the CDN purge + `max-age=60` fix—it propagates v1 and v2 globally in under 15 seconds.",
+        metrics: {
+          errorRate: 41.2,
+          p99LatencyMs: 680,
+          uptimeScore: 58.8,
+          revenueAtRiskUsd: 8900,
+          activeConnections: 6420,
+        },
+        logs: [
+          {
+            id: "a4-1",
+            timestamp: "14:05:02.000",
+            service: "cdn-control",
+            level: "WARN",
+            message:
+              "12/12 edge POPs currently serving stale /.well-known/jwks.json (v1 only)",
+            plain:
+              "All 12 regional CDN servers are still handing out the old v1-only key list.",
+          },
+        ],
+        availableCommands: [
+          {
+            command: "cdnctl status --pops=all",
+            aliases: ["cdnctl status"],
+            description: "Check which global edge regions still have the stale key list.",
+            output: [
+              "POPs stale (v1 only): 12/12 (bom, sin, fra, iad, syd, ...)",
+              "Ready to purge `/.well-known/jwks.json` and update Cache-Control to `max-age=60`.",
+            ],
+            unlocksClue: {
+              id: "clue-pops-stale",
+              label: "All 12 Edge POPs Need Purge",
+              detail: "A global purge updates all 12 regions in under 15 seconds.",
+            },
+          },
+        ],
+        choices: [
+          {
+            id: "a4-purge-cdn",
+            label: "Purge CDN `jwks.json` globally & lower TTL to `max-age=60`",
+            commandEquivalent:
+              "cdnctl purge /.well-known/jwks.json && cdnctl header set max-age=60",
+            impactSummary:
+              "Pushes both v1 and v2 keys to all 12 edge regions in seconds with zero forced logouts.",
+            riskLevel: "low",
+            nextNodeId: "auth-stage-5",
+            metricDelta: {
+              errorRate: -41.1,
+              p99LatencyMs: -470,
+              uptimeScore: 41.1,
+              revenueAtRiskUsd: -8900,
+            },
+            scoreDelta: { diagnostics: 18, mitigation: 22, composure: 20, communication: 18 },
+            tags: ["cdn-purge", "zero-logout-fix"],
+            isOptimal: true,
+            outcomeNote:
+              "Global CDN purge completed in 11 seconds—401 errors dropped from 41.2% to 0.0% without logging anyone out!",
+          },
+          {
+            id: "a4-rotate-v3",
+            label: "Rotate Vault to a third key (v3) instead of purging the CDN",
+            commandEquivalent: "vault write -f transit/keys/jwt-prod/rotate",
+            impactSummary:
+              "Breaks even more sessions because the CDN is still pinned to stale v1.",
+            riskLevel: "high",
+            nextNodeId: "auth-terminal-degraded",
+            metricDelta: { errorRate: 25, uptimeScore: -25 },
+            scoreDelta: { diagnostics: 2, mitigation: 0, composure: 4, communication: 4 },
+            tags: ["premature-key-rotation"],
+            isOptimal: false,
+            outcomeNote:
+              "Rotating to v3 without purging the CDN prolonged the outage and forced mass re-logins.",
+          },
+        ],
+      },
+
+      "auth-stage-5": {
+        id: "auth-stage-5",
+        stageIndex: 5,
+        title: "Verify Edge Sync & RCA",
+        subtitle:
+          "2:06 PM · 401 errors collapsed to 0.0%! Confirm both keys are live and lock in a permanent guardrail.",
+        timeBudgetSec: 90,
+        concepts: [
+          {
+            term: "Cache Refresh",
+            analogy:
+              "Double-checking that edge servers actually fetched the fresh file (`v1` + `v2`) and now use the shorter 60-second TTL.",
+          },
+          {
+            term: "Root-Cause Analysis",
+            analogy:
+              "Writing down why the outage happened (24h cache > rotation window) and setting a rule to publish new keys 15 minutes early next time.",
+          },
+        ],
+        plainBrief: {
+          situation:
+            "The CDN purge worked and login errors have dropped to 0%.",
+          stakes:
+            "Always verify the live `jwks.json` response after a purge, and enforce 2-phase key rotation so the next update is seamless.",
+          firstStep:
+            "Run `curl -s https://auth.cloudmesh.io/.well-known/jwks.json` to confirm both `v1` and `v2` are served, then submit the RCA.",
+        },
+        briefing: {
+          en: "Step 5: Verify edge sync and submit your RCA. Login errors are now at zero percent. Re-verify jwks.json to confirm both v1 and v2 are served with a 60-second TTL, then enable two-phase key rotation and submit the RCA summary.",
+          hi: "चरण 5: एज सिंक सत्यापन और RCA। लॉगिन एरर अब 0 प्रतिशत हैं। `jwks.json` दोबारा जांचकर पुष्टि करें कि v1 और v2 दोनों लाइव हैं, फिर 2-फेज़ रोटेशन चालू करें।",
+          kn: "ಹಂತ 5: ಎಡ್ಜ್ ಸಿಂಕ್ ಪರಿಶೀಲನೆ ಮತ್ತು RCA. ಲಾಗಿನ್ ದೋಷಗಳು ಈಗ 0% ಆಗಿವೆ. `jwks.json` ನಲ್ಲಿ v1 ಮತ್ತು v2 ಎರಡೂ ಇವೆಯೇ ಎಂದು ಖಚಿತಪಡಿಸಿ RCA ಸಲ್ಲಿಸಿ.",
+        },
+        guidedHint:
+          "Run `curl -s https://auth.cloudmesh.io/.well-known/jwks.json`, then pick the 2-phase key rotation + RCA option.",
+        metrics: {
+          errorRate: 0.1,
+          p99LatencyMs: 210,
+          uptimeScore: 99.9,
+          revenueAtRiskUsd: 0,
+          activeConnections: 5800,
+        },
+        logs: [
+          {
+            id: "a5-1",
+            timestamp: "14:06:04.220",
+            service: "edge-gateway-bom",
+            level: "INFO",
+            message:
+              "JWKS refreshed: loaded kids=['key-2026-10-v1','key-2026-11-v2'] TTL=60s; 401_rate=0.0%",
+            plain:
+              "The Mumbai gateway refreshed its key list, now recognizes both v1 and v2, and 401 errors are down to 0%.",
             highlight: true,
           },
         ],
         availableCommands: [
           {
             command: "curl -s https://auth.cloudmesh.io/.well-known/jwks.json",
-            aliases: ["curl jwks", "jwks"],
-            description: "Shows the public keys servers use to verify logins, and how long they're cached.",
+            aliases: [
+              "curl -I https://auth.cloudmesh.io/.well-known/jwks.json",
+              "curl -sI https://auth.cloudmesh.io/.well-known/jwks.json",
+              "curl jwks",
+            ],
+            description: "Confirm `jwks.json` now serves both v1 and v2 with `max-age=60`.",
             output: [
-              "HTTP/2 200 | X-Cache: HIT from bom-edge-04 | Cache-Control: public, max-age=86400",
-              "{ \"keys\": [ { \"kid\": \"key-2026-10-v1\", \"alg\": \"RS256\" } ] }",
-              "DIAGNOSIS: CDN cached old JWKS for 24h! New key 'key-2026-11-v2' is missing at edge POPs.",
+              "HTTP/2 200 OK | x-cache: MISS (fresh) | cache-control: public, max-age=60",
+              '{ "keys": [ { "kid": "key-2026-10-v1" }, { "kid": "key-2026-11-v2" } ] }',
+              "12/12 edge POPs synced — 0.0% 401 error rate confirmed.",
             ],
             unlocksClue: {
-              id: "clue-cdn-stale-jwks",
-              label: "Old key list is cached for 24 hours",
-              detail: "The CDN is holding an old copy of the public key list that doesn't include the newly created key.",
-            },
-          },
-          {
-            command: "vault read transit/keys/jwt-prod",
-            aliases: ["vault read", "vault"],
-            description: "Shows which signing keys are currently active in the key vault.",
-            output: [
-              "latest_version: 2 (kid=key-2026-11-v2) — ACTIVE SIGNING",
-              "previous_version: 1 (kid=key-2026-10-v1) — STILL VALID",
-              "NOTE: Both v1 and v2 are cryptographically valid; origin publishes both, CDN is serving stale v1-only.",
-            ],
-            unlocksClue: {
-              id: "clue-dual-keys-valid",
-              label: "The vault has both keys active",
-              detail: "Both keys are valid. Refreshing the CDN's copy fixes logins without logging anyone out.",
+              id: "clue-edge-synced",
+              label: "12/12 Edge POPs Serving v1 + v2 (0% Errors)",
+              detail:
+                "Fresh JWKS response verified with both keys active and 60s cache TTL.",
             },
           },
         ],
         choices: [
           {
-            id: "ca1-purge-ttl",
-            label: "Refresh the CDN's key list and shorten its cache time",
-            commandEquivalent: "cdnctl purge /.well-known/jwks.json && cdnctl header set max-age=60",
-            impactSummary: "Gets both keys to every region in seconds, with nobody logged out.",
+            id: "a5-enable-2phase-rca",
+            label: "Enable 2-phase key rotation (publish 15m early) & submit RCA",
+            commandEquivalent:
+              "kms-policy set --prepublish-window=15m && statuspage resolve --rca",
+            impactSummary:
+              "Guarantees future key rotations never cause login outages and records the blameless RCA.",
             riskLevel: "low",
-            nextNodeId: "auth-stage-2-verify",
-            metricDelta: {
-              errorRate: -39.5,
-              p99LatencyMs: -420,
-              uptimeScore: 39.5,
-              revenueAtRiskUsd: -8600,
-              activeConnections: -1400,
-            },
-            scoreDelta: { diagnostics: 45, mitigation: 48, composure: 45, communication: 42 },
-            tags: ["cache-invalidation", "zero-downtime-fix", "auth-architecture"],
+            nextNodeId: "auth-terminal-resolved",
+            metricDelta: { errorRate: -0.1, uptimeScore: 0.09 },
+            scoreDelta: { diagnostics: 18, mitigation: 20, composure: 18, communication: 24 },
+            tags: ["two-phase-rotation", "edge-verified", "blameless-rca"],
             isOptimal: true,
-            outcomeNote: "Refreshing the stale CDN copy fixed logins everywhere in 11 seconds without ending anyone's session.",
+            outcomeNote:
+              "Enabled 2-phase publish-before-sign policy and closed the incident with 0% login errors.",
           },
           {
-            id: "ca1-rotate-again",
-            label: "Create yet another new key right now",
-            commandEquivalent: "vault write -f transit/keys/jwt-prod/rotate",
-            impactSummary: "Makes the mismatch worse, since the CDN still serves the old list for 24 hours.",
-            riskLevel: "high",
-            nextNodeId: "auth-end-degraded",
-            metricDelta: {
-              errorRate: 24.0,
-              p99LatencyMs: 310,
-              uptimeScore: -24.0,
-              revenueAtRiskUsd: 7100,
-              activeConnections: 1200,
-            },
-            scoreDelta: { diagnostics: 10, mitigation: 8, composure: 14, communication: 14 },
-            tags: ["compounded-split-brain", "missed-cdn-cache"],
+            id: "a5-close-no-policy",
+            label: "Close the incident without adding 2-phase key rotation",
+            commandEquivalent: "statuspage resolve --skip-policy",
+            impactSummary:
+              "Finishes faster, but the next scheduled key rotation could trigger the same outage.",
+            riskLevel: "medium",
+            nextNodeId: "auth-terminal-degraded",
+            metricDelta: { errorRate: 0 },
+            scoreDelta: { diagnostics: 10, mitigation: 10, composure: 12, communication: 8 },
+            tags: ["skipped-guardrail"],
             isOptimal: false,
-            outcomeNote: "Making a third key broke even valid sessions, because the CDN was still serving the old key list.",
+            outcomeNote:
+              "Logins recovered, but skipping the 2-phase policy leaves future key rotations exposed.",
           },
         ],
       },
 
-      "auth-stage-2-verify": {
-        id: "auth-stage-2-verify",
-        stageIndex: 2,
-        title: "Make sure every region has the new keys",
-        subtitle: "2:04 PM · Login errors dropped to 1.7%. Now set up a safer rotation routine.",
-        timeBudgetSec: 60,
-        briefing: {
-          en: "Brilliant fix! Edge POPs now serve both v1 and v2 keys and 401 errors are down to 1.7 percent. Verify edge JWKS consistency and enforce a pre-publish wait before future rotations.",
-          hi: "शानदार समाधान! एज POPs अब v1 और v2 दोनों की सर्व कर रहे हैं और 401 एरर 1.7 प्रतिशत पर आ गए हैं। भविष्य के लिए टू-फेज़ रोटेशन नियम लागू करें।",
-          kn: "ಅದ್ಭುತ ಪರಿಹಾರ! ಎಡ್ಜ್ ಸರ್ವರ್‌ಗಳು ಈಗ v1 ಮತ್ತು v2 ಎರಡೂ ಕೀಗಳನ್ನು ನೀಡುತ್ತಿದ್ದು 401 ದೋಷ 1.7% ಕ್ಕೆ ಇಳಿದಿದೆ. ಭವಿಷ್ಯದ ರೋಟೇಶನ್ ನಿಯಮ ದೃಢೀಕರಿಸಿ.",
-        },
-        guidedHint:
-          "Run `curl -I https://auth.cloudmesh.io/.well-known/jwks.json` to confirm the cache time is 60 seconds, then switch to publishing keys before using them.",
-        metrics: {
-          errorRate: 1.7,
-          p99LatencyMs: 260,
-          uptimeScore: 98.3,
-          revenueAtRiskUsd: 300,
-          activeConnections: 5020,
-        },
-        logs: [
-          {
-            id: "a2-1",
-            timestamp: "14:04:05.331",
-            service: "edge-gateway-bom",
-            level: "INFO",
-            message: "JWKS refreshed: loaded kids=['key-2026-10-v1','key-2026-11-v2'] TTL=60s",
-            plain: "The key list was refreshed, now has both keys, and will refresh again every 60 seconds.",
-            highlight: true,
-          },
-        ],
-        availableCommands: [
-          {
-            command: "curl -I https://auth.cloudmesh.io/.well-known/jwks.json",
-            aliases: ["verify jwks"],
-            description: "Checks the cache time and confirms both keys are visible in every region.",
-            output: [
-              "HTTP/2 200 | X-Cache: MISS (fresh origin) | Cache-Control: public, max-age=60, stale-while-revalidate=30",
-              "Verified active kids: ['key-2026-10-v1', 'key-2026-11-v2'] across 12/12 edge POPs",
-            ],
-            unlocksClue: {
-              id: "clue-jwks-verified",
-              label: "All 12 regions match",
-              detail: "Every region now shows both keys and refreshes every 60 seconds.",
-            },
-          },
-        ],
-        choices: [
-          {
-            id: "ca2-two-phase",
-            label: "Publish new keys 15 minutes early, then close the incident",
-            commandEquivalent: "kms-policy set --prepublish-window=15m && statuspage resolve --rca",
-            impactSummary: "Makes future key changes safe, with no logouts.",
-            riskLevel: "low",
-            nextNodeId: "auth-end-resolved",
-            metricDelta: {
-              errorRate: -1.6,
-              p99LatencyMs: -70,
-              uptimeScore: 1.6,
-              revenueAtRiskUsd: -300,
-              activeConnections: -400,
-            },
-            scoreDelta: { diagnostics: 45, mitigation: 47, composure: 46, communication: 48 },
-            tags: ["two-phase-rotation", "systemic-guardrail", "blameless-rca"],
-            isOptimal: true,
-            outcomeNote: "Publish-then-sign is now policy, so caches can't cause this mismatch again.",
-          },
-        ],
-      },
-
-      "auth-end-resolved": {
-        id: "auth-end-resolved",
-        stageIndex: 3,
+      "auth-terminal-resolved": {
+        id: "auth-terminal-resolved",
+        stageIndex: 5,
         title: "Fixed — nobody was logged out",
-        subtitle: "Logins are back at 99.9%. The new safe-rotation rule is live.",
+        subtitle: "Global login SLA at 99.9%. Both keys synced and 2-phase rotation active.",
         timeBudgetSec: 0,
         briefing: {
-          en: "Clean execution! Authentication SLA is back to 99.9 percent with zero forced session revocations. Generating your Decision Replay now.",
-          hi: "बढ़िया काम! ऑथेंटिकेशन SLA 99.9 प्रतिशत पर लौट आया है। अब आपका डिसीजन रीप्ले तैयार हो रहा है।",
-          kn: "ಅತ್ಯುತ್ತಮ ಕೆಲಸ! ದೃಢೀಕರಣ SLA ಶೇಕಡಾ 99.9 ಕ್ಕೆ ಮರಳಿದೆ. ನಿಮ್ಮ ಡಿಸಿಷನ್ ರೀಪ್ಲೇ ಸಿದ್ಧವಾಗುತ್ತಿದೆ.",
+          en: "Clean recovery! You completed all 5 steps: triaged the Mumbai 401s, compared Vault against JWKS, caught the 24-hour CDN cache header, purged globally, verified edge sync, and locked in 2-phase key rotation.",
+          hi: "शानदार समाधान! आपने सभी 5 चरण पूरे किए और बिना किसी यूज़र को लॉगआउट किए सेवा बहाल कर दी।",
+          kn: "ಅದ್ಭುತ ಪರಿಹಾರ! ನೀವು ಎಲ್ಲಾ 5 ಹಂತಗಳನ್ನು ಯಶಸ್ವಿಯಾಗಿ ಪೂರ್ಣಗೊಳಿಸಿ ಲಾಗಿನ್ ಸೇವೆಯನ್ನು ಸರಿಪಡಿಸಿದ್ದೀರಿ.",
         },
         guidedHint: "Open your scorecard to read the review and copy your lab report.",
         metrics: {
-          errorRate: 0.1,
-          p99LatencyMs: 190,
-          uptimeScore: 99.9,
+          errorRate: 0.0,
+          p99LatencyMs: 205,
+          uptimeScore: 99.99,
           revenueAtRiskUsd: 0,
-          activeConnections: 4620,
+          activeConnections: 5800,
         },
         logs: [
           {
-            id: "a-end-1",
-            timestamp: "14:05:10.000",
+            id: "a-end-ok",
+            timestamp: "14:07:00.000",
             service: "incident-commander",
             level: "INFO",
-            message: "INC-AUTH-502 RESOLVED — 12/12 edge POPs synced, 2-phase rotation enforced.",
-            plain: "The incident is closed: every region has the new keys and the safe process is in place.",
+            message:
+              "INC-AUTH-502 RESOLVED — 12/12 edge POPs synced, 0% 401 errors, 2-phase rotation enforced.",
+            plain:
+              "The incident is closed: every region has both keys, errors are at 0%, and safe key rotation is live.",
             highlight: true,
           },
         ],
@@ -1187,31 +1843,31 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [],
         terminalNode: {
           status: "RESOLVED",
-          headline: "Fixed with no one logged out",
+          headline: "Fixed with zero forced logouts",
           summary:
-            "You spotted the 24-hour cache holding an old key list, refreshed it everywhere, and set up safer key changes.",
+            "You traced the Mumbai 401s to a 24-hour CDN cache on `jwks.json`, purged edge POPs cleanly, verified dual keys, and enabled 2-phase key rotation.",
           postmortemKeyTakeaway:
-            "Publish new public keys before you start signing with them, and wait at least twice the cache time.",
+            "Always publish new public verification keys ahead of signing activation by at least 2x your CDN cache TTL.",
         },
       },
 
-      "auth-end-degraded": {
-        id: "auth-end-degraded",
-        stageIndex: 3,
-        title: "Fixed, but people had to log in again",
-        subtitle: "A third key change forced a full cache flush and everyone had to sign in again.",
+      "auth-terminal-degraded": {
+        id: "auth-terminal-degraded",
+        stageIndex: 5,
+        title: "Fixed, but users had to log in again",
+        subtitle: "Avoidable key rotation or skipped guardrail prolonged login errors.",
         timeBudgetSec: 0,
         briefing: {
-          en: "Incident was contained after senior SRE intervened with a global CDN purge, but extra key rotation forced mass re-logins. Let's inspect the replay.",
-          hi: "सीनियर SRE के हस्तक्षेप से आउटेज नियंत्रित हुआ, लेकिन अतिरिक्त की रोटेशन से यूज़र्स को दोबारा लॉगिन करना पड़ा।",
-          kn: "ಹಿರಿಯ SRE ಮಧ್ಯಪ್ರವೇಶದಿಂದ ಅವಘಡ ನಿಯಂತ್ರಣಕ್ಕೆ ಬಂದಿದೆ, ಆದರೆ ಹೆಚ್ಚುವರಿ ಕೀ ರೋಟೇಶನ್‌ನಿಂದ ಬಳಕೆದಾರರು ಮತ್ತೆ ಲಾಗಿನ್ ಆಗಬೇಕಾಯಿತು.",
+          en: "Logins were restored after an on-call lead intervened, but an earlier misstep or skipped guardrail extended the impact. Open your scorecard to review each step.",
+          hi: "लॉगिन सेवा बहाल हो गई है, लेकिन कुछ कदमों की वजह से यूज़र्स को दोबारा लॉगिन करना पड़ा।",
+          kn: "ಲಾಗಿನ್ ಸೇವೆ ಮರಳಿದೆ, ಆದರೆ ಕೆಲವು ಹಂತಗಳಿಂದ ಬಳಕೆದಾರರು ಮತ್ತೆ ಲಾಗಿನ್ ಆಗಬೇಕಾಯಿತು.",
         },
-        guidedHint: "Open your scorecard to review the cache clue you missed.",
+        guidedHint: "Open your scorecard to review the cache header clue and safe path.",
         metrics: {
-          errorRate: 6.2,
-          p99LatencyMs: 540,
-          uptimeScore: 91.0,
-          revenueAtRiskUsd: 3100,
+          errorRate: 4.2,
+          p99LatencyMs: 490,
+          uptimeScore: 92.5,
+          revenueAtRiskUsd: 2400,
           activeConnections: 5200,
         },
         logs: [
@@ -1220,8 +1876,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
             timestamp: "14:08:20.000",
             service: "incident-commander",
             level: "WARN",
-            message: "INC-AUTH-502 CONTAINED (DEGRADED) — forced re-login event logged.",
-            plain: "Fixed, but users had to log in again, and it has been recorded.",
+            message:
+              "INC-AUTH-502 CONTAINED (DEGRADED) — forced re-login event or missing rotation policy logged.",
+            plain:
+              "Fixed, but users had to sign in again or permanent guardrails still need follow-up.",
             highlight: true,
           },
         ],
@@ -1229,11 +1887,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [],
         terminalNode: {
           status: "DEGRADED",
-          headline: "Fixed, but logins were reset unnecessarily",
+          headline: "Fixed, with avoidable session impact",
           summary:
-            "Changing keys a third time before checking the cache made the login problems last longer.",
+            "Rotating keys prematurely or skipping the CDN cache check / 2-phase policy extended authentication failures.",
           postmortemKeyTakeaway:
-            "Check the cache headers (`X-Cache`, `Cache-Control`) before changing any signing keys.",
+            "Inspect CDN cache headers (`X-Cache`, `Cache-Control`) before mutating cryptographic signing keys.",
         },
       },
     },
@@ -1271,7 +1929,7 @@ export function createInitialSession(
       {
         id: "init-1",
         type: "system",
-        text: `OFFGRID WAR-ROOM TERMINAL v2.4 — Connected to ${scenario.companyContext}`,
+        text: `OFFGRID LAB TERMINAL — Connected to ${scenario.companyContext}`,
         timestamp: nowTimeStr(),
       },
       {
@@ -1283,7 +1941,7 @@ export function createInitialSession(
       {
         id: "init-3",
         type: "output",
-        text: `Type 'help' to list diagnostic commands, 'status' for telemetry, or run live cluster commands.`,
+        text: `Type 'help' to list diagnostic commands, 'status' for metrics, or click a command below.`,
         timestamp: nowTimeStr(),
       },
     ],
@@ -1318,7 +1976,7 @@ export function executeTerminalCommand(
     {
       id: `in-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       type: "input",
-      text: `sre@prod-blr-01:~$ ${trimmed}`,
+      text: `$ ${trimmed}`,
       timestamp: ts,
     },
   ];
@@ -1344,19 +2002,19 @@ export function executeTerminalCommand(
 
   if (normalized === "help" || normalized === "?") {
     const cmdHelp = node.availableCommands.map(
-      (c) => `  ${c.command.padEnd(42, " ")} — ${c.description}`
+      (c) => `  ${c.command.padEnd(44, " ")} — ${c.description}`
     );
     nextLines.push({
       id: `out-help-${Date.now()}`,
       type: "output",
       text: [
-        "Available diagnostic commands for this stage:",
+        `Available diagnostic commands for Step ${node.stageIndex}:`,
         ...(cmdHelp.length ? cmdHelp : ["  (No diagnostic commands remaining at terminal state)"]),
         "",
         "Built-in utilities:",
-        "  status                                     — Show current incident KPIs & clues",
-        "  ls                                         — List incident runbooks & log sockets",
-        "  clear                                      — Clear terminal buffer",
+        "  status                                       — Show current incident metrics & clues",
+        "  ls                                           — List incident files & logs",
+        "  clear                                        — Clear terminal buffer",
       ].join("\n"),
       timestamp: ts,
     });
@@ -1368,7 +2026,7 @@ export function executeTerminalCommand(
       id: `out-stat-${Date.now()}`,
       type: "output",
       text: [
-        `STAGE: ${node.title}`,
+        `STEP ${node.stageIndex} OF ${scenario.totalSteps}: ${node.title}`,
         `Error Rate: ${session.metrics.errorRate}% | P99 Latency: ${session.metrics.p99LatencyMs}ms | Uptime: ${session.metrics.uptimeScore}%`,
         `Revenue at Risk: $${session.metrics.revenueAtRiskUsd}/min | Active Connections: ${session.metrics.activeConnections}`,
         `Clues Discovered (${session.cluesDiscovered.length}): ${
@@ -1384,7 +2042,7 @@ export function executeTerminalCommand(
     nextLines.push({
       id: `out-ls-${Date.now()}`,
       type: "output",
-      text: "deploy.diff   envoy.yaml   idempotency.go   runbook-p0.md   slowlog.txt",
+      text: "deploy.diff   envoy.yaml   idempotency.go   runbook.md   slowlog.txt",
       timestamp: ts,
     });
     return { session: { ...session, commandsRun, terminalLines: nextLines } };
@@ -1409,7 +2067,7 @@ export function executeTerminalCommand(
       !cluesDiscovered.some((c) => c.id === matchedCmd.unlocksClue!.id)
     ) {
       cluesDiscovered.push(matchedCmd.unlocksClue);
-      bonusDiagnostics = 6;
+      bonusDiagnostics = 4;
     }
 
     if (matchedCmd.logInjection) {
@@ -1471,7 +2129,7 @@ export function executeTerminalCommand(
   nextLines.push({
     id: `err-${Date.now()}`,
     type: "error",
-    text: `bash: ${trimmed}: command not recognized in this incident scope. Type 'help' to see live cluster tools.`,
+    text: `bash: ${trimmed}: command not recognized for this step. Type 'help' to see available commands.`,
     timestamp: ts,
   });
 
@@ -1499,7 +2157,7 @@ export function applyDecision(
   const updatedMetrics: MetricSnapshot = {
     errorRate: clamp(
       session.metrics.errorRate + (choice.metricDelta.errorRate ?? 0),
-      0.1,
+      0.0,
       100
     ),
     p99LatencyMs: Math.round(
@@ -1533,11 +2191,12 @@ export function applyDecision(
   };
 
   // Reward inspecting at least 1 clue before acting in stage
-  const stageClueBonus = session.cluesDiscovered.length > session.decisions.length ? 5 : 0;
+  const stageClueBonus =
+    session.cluesDiscovered.length > session.decisions.length ? 3 : 0;
 
   const decisionRecord: DecisionRecord = {
     nodeId: node.id,
-    nodeTitle: node.title,
+    nodeTitle: `Step ${node.stageIndex}: ${node.title}`,
     choiceId: choice.id,
     choiceLabel: choice.label,
     commandEquivalent: choice.commandEquivalent,
@@ -1562,7 +2221,7 @@ export function applyDecision(
     {
       id: `act-in-${Date.now()}`,
       type: "input",
-      text: `sre@prod-blr-01:~$ ${choice.commandEquivalent}`,
+      text: `$ ${choice.commandEquivalent}`,
       timestamp: ts,
     },
     {
@@ -1574,7 +2233,9 @@ export function applyDecision(
     {
       id: `act-stage-${Date.now()}`,
       type: "system",
-      text: `>>> Transitioned to ${nextNode.title}`,
+      text: nextNode.terminalNode
+        ? `>>> ${nextNode.title}`
+        : `>>> Moved to Step ${nextNode.stageIndex} of ${scenario.totalSteps}: ${nextNode.title}`,
       timestamp: ts,
     },
   ];
@@ -1607,7 +2268,7 @@ export function computeDeterministicScores(
   session: SimulationSession
 ): DeterministicScoreSummary {
   const modeMultiplier = session.mode === "crisis" ? 1.08 : 1.0;
-  const clueBonus = Math.min(12, session.cluesDiscovered.length * 4);
+  const clueBonus = Math.min(12, session.cluesDiscovered.length * 2.5);
 
   const normalize = (raw: number) =>
     Math.min(100, Math.max(18, Math.round((raw + clueBonus * 0.5) * modeMultiplier)));
@@ -1640,12 +2301,10 @@ export function computeDeterministicScores(
       ? "B"
       : "C";
 
-  const tags = Array.from(
-    new Set(session.decisions.flatMap((d) => d.tags))
-  );
+  const tags = Array.from(new Set(session.decisions.flatMap((d) => d.tags)));
 
   let archetype = "Steady On-Call Responder";
-  if (overall >= 90 && session.cluesDiscovered.length >= 2) {
+  if (overall >= 90 && session.cluesDiscovered.length >= 3) {
     archetype = "Principal Incident Commander";
   } else if (overall >= 80) {
     archetype = "Data-First Systems Debugger";
