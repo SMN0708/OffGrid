@@ -1,4 +1,5 @@
 import type { LogEntry, ScenarioDefinition, ScenarioNode } from "@/data/scenarios";
+import { splitChainedCommands, splitPipeStages, validateShellCommand } from "@/lib/sreShell";
 
 export type TopologyNodeKey = "users" | "edge" | "pods" | "cache" | "db";
 export type NodeHealthStatus = "healthy" | "degraded" | "critical";
@@ -40,6 +41,10 @@ export interface TelemetryPoint {
   predictedErrorRate: number;
   prediction?: PredictionChoice;
   actualOutcome?: PredictionChoice;
+  predictedLabel?: string;
+  predictedPlainLabel?: string;
+  actualOutcomeLabel?: string;
+  actualOutcomePlainLabel?: string;
   matched?: boolean;
 }
 
@@ -90,328 +95,28 @@ const VALID_COMMAND_PREFIXES: RegExp[] = [
   /^(pg_stat_activity|pg_locks)(\s+|$)/,
   /^(psql|pgbouncer)(\s+|$)/,
   /^explain(\s+analyze)?(\s+|$)/,
-  /^(curl|dig|nslookup|openssl)(\s+|$)/,
-  /^(top|htop|uptime|ss|netstat|free|df|ps|dmesg|cat|grep|tail|kill)(\s+|$)/,
-  /^git\s+(diff|log|status)\b/,
+  /^(curl|dig|nslookup|openssl|ping)(\s+|$)/,
+  /^(top|htop|uptime|ss|netstat|lsof|free|df|ps|dmesg|cat|head|tail|grep|egrep|diff|kill)(\s+|$)/,
+  /^git\s+(diff|log|status|show)\b/,
   /^(vault|cdnctl|queue-cli|flags|rds-ctl|kms-policy|statuspage|ingress|ci|ledger|envoyctl|coredns|istioctl|cert-manager|echo)(\s+|$)/,
   /^(help|\?|clear|status|ls)(\s+|$)/,
 ];
 
 export interface CommandTargetValidationResult {
   valid: boolean;
-  errorType?: "host" | "flag" | "subcommand";
+  errorType?: "command" | "host" | "flag" | "subcommand" | "file" | "sql";
   error?: string;
 }
 
-const KNOWN_HOST_PATTERNS: RegExp[] = [
-  /^localhost$/i,
-  /^127\.0\.0\.1$/,
-  /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/,
-  /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/,
-  /^(redis|cache|idemp|pg|postgres|db|checkout|cart|orders|payment|payments|upi|auth|login|jwks|cdn|edge|bom|inventory|search|photo|upload|vault|coredns|dns|mesh|sms|notify|webhook|gateway|api|app|svc|service|worker|envoy|istio)/i,
-  /\.(mesh\.local|svc\.cluster\.local|cluster\.local|internal|prod|paygrid\.in|offgrid\.dev|shop\.in|local)$/i,
-];
-
-function isKnownInfraHost(rawHost: string): boolean {
-  const cleaned = rawHost
-    .trim()
-    .replace(/^['"]|['"]$/g, "")
-    .replace(/^https?:\/\//i, "")
-    .split("/")[0]
-    .split(":")[0]
-    .toLowerCase();
-  if (!cleaned) return false;
-  // Explicitly reject fake / test / unrelated databases like fake-mongo-node-99
-  if (/(fake|invalid|nonexistent|bogus|doesnotexist|unknown|mongo|cassandra|oracle|mysql-99|foo|bar|baz|test-host)/i.test(cleaned)) {
-    return false;
-  }
-  return KNOWN_HOST_PATTERNS.some((re) => re.test(cleaned));
-}
-
 /**
- * Strict hostname, subcommand, and flag validator so fallback mode NEVER blindly
- * matches `redis-cli`, `kubectl`, `psql`, or `curl` against non-existent hosts
- * (e.g. `fake-mongo-node-99`) or invalid subcommands/flags.
+ * Strict hostname, subcommand, flag, file, SQL, and pipe validator.
+ * Delegates to the shared sreShell validator so fallback mode NEVER blindly
+ * matches commands against non-existent hosts, bad flags, or missing files.
  */
 export function validateCommandTargetAndFlags(
   rawInput: string
 ): CommandTargetValidationResult {
-  const trimmed = rawInput.trim();
-  if (!trimmed) return { valid: true };
-
-  // Tokenize respecting simple quotes
-  const tokens: string[] = [];
-  const tokenRe = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(trimmed)) !== null) {
-    tokens.push(m[1] ?? m[2] ?? m[3] ?? "");
-  }
-  if (tokens.length === 0) return { valid: true };
-
-  const bin = tokens[0].toLowerCase();
-  const args = tokens.slice(1);
-
-  // 1. Validate explicit host targets (-h / --host / URLs / dig / openssl -connect)
-  if (bin === "redis-cli") {
-    const validRedisFlags = new Set([
-      "-h", "-p", "-a", "-n", "-u", "-c", "-r", "-i",
-      "--tls", "--stat", "--latency", "--latency-history", "--bigkeys",
-      "--memkeys", "--scan", "--pattern", "--raw", "--no-auth-warning", "--user", "--pass",
-    ]);
-    const validRedisSubcmds = new Set([
-      "info", "slowlog", "ping", "monitor", "client", "config", "acl",
-      "flushall", "flushdb", "keys", "scan", "get", "set", "exists",
-      "dbsize", "memory", "latency", "cluster", "role", "stats", "auth",
-      "ttl", "del", "type", "hlen", "llen", "scard", "zcard", "command",
-    ]);
-
-    const positionals: string[] = [];
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg === "-h" || arg === "--host") {
-        const host = args[i + 1];
-        if (!host) {
-          return {
-            valid: false,
-            errorType: "flag",
-            error: `Unrecognized option or bad number of args for: '${arg}'`,
-          };
-        }
-        if (!isKnownInfraHost(host)) {
-          return {
-            valid: false,
-            errorType: "host",
-            error: `Could not connect to Redis at ${host}:6379: Name or service not known`,
-          };
-        }
-        i++;
-        continue;
-      }
-      if (arg.startsWith("--host=")) {
-        const host = arg.slice("--host=".length);
-        if (!isKnownInfraHost(host)) {
-          return {
-            valid: false,
-            errorType: "host",
-            error: `Could not connect to Redis at ${host}:6379: Name or service not known`,
-          };
-        }
-        continue;
-      }
-      if (["-p", "-a", "-n", "-u", "-r", "-i", "--pattern", "--user", "--pass"].includes(arg)) {
-        i++;
-        continue;
-      }
-      if (arg.startsWith("-")) {
-        const flagName = arg.split("=")[0];
-        if (!validRedisFlags.has(flagName)) {
-          return {
-            valid: false,
-            errorType: "flag",
-            error: `Unrecognized option or bad number of args for: '${flagName}'`,
-          };
-        }
-        continue;
-      }
-      positionals.push(arg);
-    }
-
-    if (positionals.length > 0 && !validRedisSubcmds.has(positionals[0].toLowerCase())) {
-      return {
-        valid: false,
-        errorType: "subcommand",
-        error: `(error) ERR unknown command '${positionals[0]}', with args beginning with: ${positionals.slice(1).map((a) => `'${a}'`).join(" ")}`.trim(),
-      };
-    }
-    return { valid: true };
-  }
-
-  if (bin === "kubectl" || bin === "k") {
-    const validSubcmds = new Set([
-      "get", "describe", "top", "logs", "rollout", "scale", "delete", "set", "patch", "exec", "apply", "config",
-    ]);
-    const validResources = new Set([
-      "pod", "pods", "po", "deploy", "deployment", "deployments",
-      "svc", "service", "services", "node", "nodes", "no",
-      "event", "events", "ev", "cm", "configmap", "configmaps",
-      "secret", "secrets", "ing", "ingress", "hpa", "rs", "replicaset", "all",
-      "endpoints", "ep", "statefulset", "sts", "daemonset", "ds", "namespace", "ns",
-    ]);
-    const validLongFlags = new Set([
-      "--namespace", "--all-namespaces", "--selector", "--all", "--tail", "--since",
-      "--previous", "--to-revision", "--replicas", "--type", "--patch", "--limits",
-      "--requests", "--output", "--wide", "--sort-by", "--containers", "--field-selector",
-      "--watch", "--grace-period", "--force", "--dry-run", "--context", "--kubeconfig",
-      "--show-labels", "--no-headers", "--ignore-not-found", "--timeout",
-    ]);
-
-    const sub = args[0]?.toLowerCase();
-    if (!sub || !validSubcmds.has(sub)) {
-      return {
-        valid: false,
-        errorType: "subcommand",
-        error: `Error: unknown command "${args[0] ?? ""}" for "kubectl"\nRun 'kubectl --help' for usage.`,
-      };
-    }
-
-    for (let i = 1; i < args.length; i++) {
-      const a = args[i];
-      if (a.startsWith("--")) {
-        const flagName = a.split("=")[0];
-        if (!validLongFlags.has(flagName)) {
-          return {
-            valid: false,
-            errorType: "flag",
-            error: `Error: unknown flag: ${flagName}`,
-          };
-        }
-      } else if (a === "-n" || a === "-l" || a === "-o" || a === "-c") {
-        i++;
-      } else if (a.startsWith("-") && !/^-[Anlocfpw]+$/.test(a)) {
-        return {
-          valid: false,
-          errorType: "flag",
-          error: `Error: unknown shorthand flag: '${a.slice(1)}' in ${a}`,
-        };
-      }
-    }
-
-    // Validate resource type for get/describe/top/delete
-    if (["get", "describe", "top", "delete"].includes(sub)) {
-      const firstPos = args.slice(1).find((a) => !a.startsWith("-"));
-      if (firstPos) {
-        const resBase = firstPos.split("/")[0].toLowerCase();
-        if (!validResources.has(resBase)) {
-          return {
-            valid: false,
-            errorType: "subcommand",
-            error: `error: the server doesn't have a resource type "${resBase}"`,
-          };
-        }
-      }
-    }
-
-    if (sub === "rollout") {
-      const action = args[1]?.toLowerCase();
-      if (action && !["status", "history", "undo", "restart", "pause", "resume"].includes(action)) {
-        return {
-          valid: false,
-          errorType: "subcommand",
-          error: `Error: unknown command "${args[1]}" for "kubectl rollout"`,
-        };
-      }
-    }
-
-    return { valid: true };
-  }
-
-  if (bin === "psql") {
-    const validPsqlFlags = new Set([
-      "-h", "-p", "-U", "-d", "-c", "-f", "-l", "-x", "-t", "-A", "-q", "-W",
-      "--host", "--port", "--username", "--dbname", "--command", "--file",
-    ]);
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg === "-h" || arg === "--host") {
-        const host = args[i + 1];
-        if (!host || !isKnownInfraHost(host)) {
-          return {
-            valid: false,
-            errorType: "host",
-            error: `psql: error: could not translate host name "${host ?? ""}" to address: Name or service not known`,
-          };
-        }
-        i++;
-        continue;
-      }
-      if (arg.startsWith("--host=")) {
-        const host = arg.slice("--host=".length);
-        if (!isKnownInfraHost(host)) {
-          return {
-            valid: false,
-            errorType: "host",
-            error: `psql: error: could not translate host name "${host}" to address: Name or service not known`,
-          };
-        }
-        continue;
-      }
-      if (["-p", "-U", "-d", "-c", "-f", "--port", "--username", "--dbname", "--command", "--file"].includes(arg)) {
-        i++;
-        continue;
-      }
-      if (arg.startsWith("-")) {
-        const flagName = arg.split("=")[0];
-        if (!validPsqlFlags.has(flagName)) {
-          return {
-            valid: false,
-            errorType: "flag",
-            error: `psql: unrecognized option '${flagName}'`,
-          };
-        }
-      }
-    }
-    return { valid: true };
-  }
-
-  if (bin === "curl") {
-    const validCurlLong = new Set([
-      "--head", "--include", "--verbose", "--silent", "--show-error", "--location",
-      "--header", "--request", "--data", "--data-raw", "--resolve", "--connect-timeout",
-      "--max-time", "--insecure", "--http2", "--write-out", "--output", "--fail",
-    ]);
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg.startsWith("--")) {
-        const flagName = arg.split("=")[0];
-        if (!validCurlLong.has(flagName)) {
-          return {
-            valid: false,
-            errorType: "flag",
-            error: `curl: option ${flagName}: is unknown`,
-          };
-        }
-      } else if (/^https?:\/\//i.test(arg)) {
-        const host = arg.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0];
-        if (!isKnownInfraHost(host)) {
-          return {
-            valid: false,
-            errorType: "host",
-            error: `curl: (6) Could not resolve host: ${host} (Name or service not known)`,
-          };
-        }
-      }
-    }
-    return { valid: true };
-  }
-
-  if (bin === "dig" || bin === "nslookup") {
-    const hostArg = args.find((a) => !a.startsWith("-") && !a.startsWith("+") && !a.startsWith("@") && !["A", "AAAA", "SRV", "TXT", "CNAME", "NS"].includes(a.toUpperCase()));
-    if (hostArg && !isKnownInfraHost(hostArg)) {
-      return {
-        valid: false,
-        errorType: "host",
-        error: `;; connection timed out / NXDOMAIN: could not resolve '${hostArg}': Name or service not known`,
-      };
-    }
-    return { valid: true };
-  }
-
-  if (bin === "openssl") {
-    const connIdx = args.indexOf("-connect");
-    if (connIdx !== -1 && args[connIdx + 1]) {
-      const host = args[connIdx + 1].split(":")[0];
-      if (!isKnownInfraHost(host)) {
-        return {
-          valid: false,
-          errorType: "host",
-          error: `BIO_lookup_ex:system lib:Name or service not known (${host})\nconnect:errno=0`,
-        };
-      }
-    }
-    return { valid: true };
-  }
-
-  return { valid: true };
+  return validateShellCommand(rawInput);
 }
 
 /**
@@ -429,17 +134,19 @@ export function validateCliCommand(
   }
 
   const lower = trimmed.toLowerCase();
+  const firstSegment = splitChainedCommands(trimmed)[0] ?? trimmed;
+  const baseLower = (splitPipeStages(firstSegment)[0] ?? firstSegment).toLowerCase();
 
   if (
     extraValidCommands.some((cmd) => {
       const base = cmd.trim().toLowerCase();
-      return base && (lower === base || lower.startsWith(`${base} `));
+      return base && (lower === base || lower.startsWith(`${base} `) || baseLower === base);
     })
   ) {
     return { valid: true };
   }
 
-  if (VALID_COMMAND_PREFIXES.some((re) => re.test(lower))) {
+  if (VALID_COMMAND_PREFIXES.some((re) => re.test(baseLower))) {
     return { valid: true };
   }
 
@@ -620,8 +327,8 @@ export function classifyRawInput(
   const diagnosticPatterns = [
     /redis-cli/,
     /redis\s+(info|slowlog|monitor)/,
-    /kubectl\s+(get|describe|top|logs|rollout\s+history)/,
-    /\bk\s+(get|describe|top|logs)/,
+    /kubectl\s+(get|describe|top|logs|events|diff|rollout\s+history)/,
+    /\bk\s+(get|describe|top|logs|events|diff)/,
     /pg_stat_activity/,
     /pg_locks/,
     /explain\s+analyze/,
@@ -629,18 +336,23 @@ export function classifyRawInput(
     /\bdig\b/,
     /\bnslookup\b/,
     /\bopenssl\b/,
+    /\bping\b/,
     /istioctl\s+(proxy-status|authn|describe|pc)/,
     /coredns\s+(status|cache|stats)/,
     /cert-manager\s+(status|get|describe)/,
     /\bgrep\b/,
+    /\begrep\b/,
     /\bcat\b/,
+    /\bhead\b/,
     /\btail\b/,
+    /\bdiff\b/,
     /\bcurl\b/,
     /\btop\b/,
     /\bhtop\b/,
     /\buptime\b/,
     /\bss\b/,
     /\bnetstat\b/,
+    /\blsof\b/,
     /\bfree\b/,
     /\bdf\b/,
     /\bps\b/,
@@ -648,7 +360,7 @@ export function classifyRawInput(
     /vault\s+read/,
     /queue-cli\s+(stats|dlq)/,
     /cdnctl\s+status/,
-    /git\s+(diff|log|status)/,
+    /git\s+(diff|log|status|show)/,
     /^\s*(help|\?|status|ls)\b/,
   ];
   if (diagnosticPatterns.some((re) => re.test(text))) {
@@ -1354,19 +1066,91 @@ export function formatDynamicCliOutput(
   };
 }
 
+/**
+ * Maps user hypothesis intent + calibration accuracy to a distinct predicted_p95
+ * so the dashed blue Predicted curve visually reflects what the user expected
+ * instead of mirroring actual_p95.
+ */
+export function computePredictedP95(params: {
+  prevActualP95: number;
+  actualP95: number;
+  accuracyPct: number;
+  hypothesisId?: string;
+  hypothesisLabel: string;
+  hypothesisPlainLabel?: string;
+  curveEffect?: "drop" | "steady" | "spike";
+  isDiagnosticMode?: boolean;
+  stepIndex?: number;
+}): number {
+  const {
+    prevActualP95,
+    actualP95,
+    accuracyPct,
+    hypothesisId,
+    hypothesisLabel,
+    hypothesisPlainLabel,
+    curveEffect,
+    isDiagnosticMode,
+    stepIndex = 1,
+  } = params;
+
+  // Only keep predicted_p95 within ±3% of actual_p95 when the hypothesis accurately matches (>= 75%)
+  if (accuracyPct >= 75) {
+    const jitter = stepIndex % 2 === 0 ? 1.02 : 0.98;
+    return Math.max(80, Math.round(actualP95 * jitter));
+  }
+
+  const combinedText = `${hypothesisId ?? ""} ${hypothesisLabel} ${hypothesisPlainLabel ?? ""}`.toLowerCase();
+
+  // 1. User predicted a fix / recovery / healthy outcome -> dashed blue drops visibly toward recovery
+  const predictedRecovery =
+    curveEffect === "drop" ||
+    hypothesisId === "mut_drain_drop" ||
+    hypothesisId === "diag_recovered_ok" ||
+    /(drop|drain|clear|recover|healthy|fix|normal|baseline restored|finish fast)/i.test(
+      combinedText
+    );
+  if (predictedRecovery) {
+    return Math.max(120, Math.round(prevActualP95 * 0.45));
+  }
+
+  // 2. User predicted a crash / spike / bottleneck when latency is moderate (< 3000ms), or missed a diagnostic check -> visibly diverges upward
+  const predictedSpikeOrBottleneck =
+    curveEffect === "spike" ||
+    hypothesisId === "mut_cold_spike" ||
+    /(crash|spike|jammed|bottleneck|saturation|oom|lock|exhaust|overload|failover|flood|storm|throttl)/i.test(
+      combinedText
+    );
+  if (
+    isDiagnosticMode ||
+    (predictedSpikeOrBottleneck && prevActualP95 < 3000) ||
+    curveEffect === "spike"
+  ) {
+    return Math.min(12500, Math.max(240, Math.round(prevActualP95 * 1.25)));
+  }
+
+  // 3. Missed flat/shift expectation when actual dropped or spiked sharply -> stays near prevActualP95 (diverging from actual)
+  if (Math.abs(prevActualP95 - actualP95) >= Math.max(180, actualP95 * 0.2)) {
+    return Math.max(120, Math.round(prevActualP95));
+  }
+
+  // Guarantee visible divergence on any remaining miss (< 75% accuracy)
+  return Math.min(12500, Math.max(240, Math.round(prevActualP95 * 1.25)));
+}
+
 function projectPredictedMetrics(
   state: PredictionEngineState,
   curveEffect: "drop" | "steady" | "spike"
 ): { latency: number; errorRate: number } {
   if (curveEffect === "drop") {
     return {
-      latency: Math.max(180, Math.round(state.p95Latency * 0.25)),
+      latency: Math.max(120, Math.round(state.p95Latency * 0.45)),
       errorRate: clamp(state.errorRate * 0.15, 0.2, 100),
     };
   }
   if (curveEffect === "spike") {
     return {
-      latency: Math.min(11500, Math.round(state.p95Latency * 1.65 + 900)),
+      latency: Math.min(12500, Math.round(state.p95Latency * 1.25)),
       errorRate: clamp(state.errorRate + 24, 0, 100),
     };
   }
@@ -1504,6 +1288,18 @@ export function evaluateAction(
     rawInput.trim().split(/\s+/).slice(0, 2).join(" ").slice(0, 14) ||
     `T${stepNum}`;
 
+  const computedPredictedP95 = computePredictedP95({
+    prevActualP95: state.p95Latency,
+    actualP95: nextLatency,
+    accuracyPct: predictionMatched ? 95 : 28,
+    hypothesisId: chosenObj?.id,
+    hypothesisLabel: chosenObj?.label ?? userPrediction,
+    hypothesisPlainLabel: chosenObj?.plainLabel,
+    curveEffect: chosenObj?.curveEffect,
+    isDiagnosticMode: choiceSet.mode === "diagnostic",
+    stepIndex: stepNum,
+  });
+
   const nextState: PredictionEngineState = {
     ...state,
     errorRate: nextError,
@@ -1521,11 +1317,15 @@ export function evaluateAction(
         step: stepNum,
         label: shortLabel,
         actualLatencyMs: nextLatency,
-        predictedLatencyMs: predicted.latency,
+        predictedLatencyMs: computedPredictedP95,
         actualErrorRate: nextError,
         predictedErrorRate: predicted.errorRate,
         prediction: userPrediction,
         actualOutcome,
+        predictedLabel: chosenObj?.label ?? userPrediction,
+        predictedPlainLabel: chosenObj?.plainLabel ?? chosenObj?.label ?? userPrediction,
+        actualOutcomeLabel,
+        actualOutcomePlainLabel,
         matched: predictionMatched,
       },
     ],

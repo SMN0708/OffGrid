@@ -195,15 +195,48 @@ export default function TelemetryCurve({
           ))}
         </svg>
 
-        {lastSummary ? (
+        {lastSummary && latest && latest.step > 0 ? (
           <p
-            className={`mt-1.5 rounded-xl px-2.5 py-1.5 text-[11px] leading-4 font-medium ${
-              latest?.matched
-                ? "bg-[#1F6E58]/10 text-[#1F6E58]"
-                : "bg-[#3898EC]/10 text-[#24112B]/80"
+            className={`mt-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] leading-4 font-medium ${
+              latest.matched
+                ? "bg-[#1F6E58]/10 text-[#1F6E58] border-[#1F6E58]/25"
+                : "bg-[#FF5A36]/10 text-[#9A2C16] border-[#FF5A36]/30"
             }`}
           >
-            {latest?.matched ? "+15 Calibration pts — " : "Calibration miss — "}
+            {latest.matched ? (
+              <>
+                <strong className="font-mono font-bold">+15 Calibration pts</strong>
+                {" — "}
+                {plainEnglish && lastPlainSummary ? lastPlainSummary : lastSummary}
+              </>
+            ) : (
+              <>
+                <strong className="font-mono font-bold">+0 Calibration pts</strong>
+                {" — Missed prediction: you expected "}
+                <strong>
+                  &ldquo;
+                  {plainEnglish
+                    ? latest.predictedPlainLabel || latest.predictedLabel || "your guess"
+                    : latest.predictedLabel || "your guess"}
+                  &rdquo;
+                </strong>
+                {", actual was "}
+                <strong>
+                  &ldquo;
+                  {plainEnglish
+                    ? latest.actualOutcomePlainLabel ||
+                      latest.actualOutcomeLabel ||
+                      lastPlainSummary ||
+                      lastSummary
+                    : latest.actualOutcomeLabel || lastSummary}
+                  &rdquo;
+                </strong>
+                .
+              </>
+            )}
+          </p>
+        ) : lastSummary ? (
+          <p className="mt-1.5 rounded-xl bg-[#F3EEFF] px-2.5 py-1.5 text-[11px] leading-4 font-medium text-[#24112B]/80">
             {plainEnglish && lastPlainSummary ? lastPlainSummary : lastSummary}
           </p>
         ) : (

@@ -75,14 +75,6 @@ export default function TrajectoryNodeGraph({
     }
   }, [nodes.length, isDark]);
 
-  const latestNode = nodes[nodes.length - 1];
-  const isLiveLlm =
-    latestNode?.engineSource === "fine-tuned-llm" ||
-    (!latestNode?.engineSource &&
-      (latestNode?.inferenceSource === "hf-lora" ||
-        latestNode?.inferenceSource === "hf-router"));
-  const activeModelLabel = latestNode?.modelId || "kiawebutkiawer/offgrid-terminal-sim";
-
   if (nodes.length === 0) {
     return null;
   }
@@ -97,38 +89,13 @@ export default function TrajectoryNodeGraph({
     >
       {/* Header & Legend */}
       <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <span
-            className={`font-mono text-[10px] font-bold uppercase tracking-wider ${
-              isDark ? "text-zinc-300" : "text-[#24112B]/80"
-            }`}
-          >
-            Causal Trajectory ({nodes.length} {nodes.length === 1 ? "step" : "steps"})
-          </span>
-          <span
-            title={
-              isLiveLlm
-                ? `Live LLM inference served by ${activeModelLabel}`
-                : "Running local deterministic telemetry fallback (check server logs for HF status)"
-            }
-            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[9px] font-bold ${
-              isLiveLlm
-                ? isDark
-                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/30"
-                  : "bg-[#1F6E58]/12 text-[#1F6E58] border border-[#1F6E58]/25"
-                : isDark
-                ? "bg-amber-500/15 text-amber-300 border border-amber-400/25"
-                : "bg-amber-100 text-amber-800 border border-amber-300/60"
-            }`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                isLiveLlm ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
-              }`}
-            />
-            {isLiveLlm ? "LLM Physics" : "Deterministic Fallback"}
-          </span>
-        </div>
+        <span
+          className={`font-mono text-[10px] font-bold uppercase tracking-wider ${
+            isDark ? "text-zinc-300" : "text-[#24112B]/80"
+          }`}
+        >
+          Causal Trajectory ({nodes.length} {nodes.length === 1 ? "step" : "steps"})
+        </span>
 
         <div className="flex items-center gap-2.5 text-[10px] font-mono">
           <span

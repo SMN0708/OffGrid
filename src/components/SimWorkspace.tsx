@@ -44,6 +44,7 @@ import TrajectoryNodeGraph from "@/components/TrajectoryNodeGraph";
 import { computeRunScore, type RunTelemetry } from "@/lib/scoring";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
 import {
+  computePredictedP95,
   createInitialPredictionState,
   evaluateAction,
   formatDynamicCliOutput,
@@ -696,7 +697,43 @@ export default function SimWorkspace() {
         modelResult?.evaluation_reason ||
         `Command failed validation (${strictCheck.errorType ?? "target"} error) — no clues captured.`;
 
+      const errPredictedP95 = computePredictedP95({
+        prevActualP95: predState.p95Latency,
+        actualP95: predState.p95Latency,
+        accuracyPct: 0,
+        hypothesisId: chosenChoiceObj?.id,
+        hypothesisLabel: chosenLabel,
+        hypothesisPlainLabel: chosenPlainLabel,
+        curveEffect: chosenChoiceObj?.curveEffect,
+        isDiagnosticMode: activePredictionSet?.mode === "diagnostic",
+        stepIndex: predState.telemetryHistory.length,
+      });
+
       setInvalidCommandsCount((c) => c + 1);
+      setWrongPredictionsCount((c) => c + 1);
+      setDiagnosticWrongPredictions((c) => c + 1);
+      setPredState((prev) => ({
+        ...prev,
+        calibrationAttempts: prev.calibrationAttempts + 1,
+        telemetryHistory: [
+          ...prev.telemetryHistory.slice(-29),
+          {
+            step: prev.telemetryHistory.length,
+            label: recordedCmd.split(/\s+/).slice(0, 2).join(" ").slice(0, 14),
+            actualLatencyMs: prev.p95Latency,
+            predictedLatencyMs: errPredictedP95,
+            actualErrorRate: prev.errorRate,
+            predictedErrorRate: prev.errorRate,
+            prediction: selectedPrediction,
+            actualOutcome: "invalid_target",
+            predictedLabel: chosenLabel,
+            predictedPlainLabel: chosenPlainLabel,
+            actualOutcomeLabel: `Command error (${strictCheck.errorType ?? "host/flag"} not found)`,
+            actualOutcomePlainLabel: "Command failed — that host or flag does not exist",
+            matched: false,
+          },
+        ],
+      }));
       setLastEvalSummary(errReason);
       setLastEvalPlainSummary(
         "That command targeted a host or flag that doesn't exist in this cluster, so no clues were collected."
@@ -791,16 +828,35 @@ export default function SimWorkspace() {
         : evalResult.predictionMatched
         ? 95
         : 28;
+    const isHit = modelResult ? accuracyPct >= 75 : evalResult.predictionMatched;
     const modelConfidence = modelResult?.model_confidence ?? 0.9;
     const evalReason = modelResult?.evaluation_reason ?? evalResult.summary;
 
-    // Sync model-computed p95 & errorRate into PredictionEngineState & TelemetryCurve history
+    const predictedP95Ms = computePredictedP95({
+      prevActualP95: predState.p95Latency,
+      actualP95: nextP95Ms,
+      accuracyPct,
+      hypothesisId: chosenChoiceObj?.id,
+      hypothesisLabel: chosenLabel,
+      hypothesisPlainLabel: chosenPlainLabel,
+      curveEffect: chosenChoiceObj?.curveEffect,
+      isDiagnosticMode: activePredictionSet?.mode === "diagnostic",
+      stepIndex: predState.telemetryHistory.length,
+    });
+
+    // Sync model-computed actual p95, hypothesis-driven predicted p95, and calibration hit/miss
     const syncedHistory = evalResult.nextState.telemetryHistory.map((pt, idx, arr) =>
       idx === arr.length - 1
         ? {
             ...pt,
             actualLatencyMs: nextP95Ms,
+            predictedLatencyMs: predictedP95Ms,
             actualErrorRate: nextErrorRatePct,
+            predictedLabel: chosenLabel,
+            predictedPlainLabel: chosenPlainLabel,
+            actualOutcomeLabel: evalResult.actualOutcomeLabel,
+            actualOutcomePlainLabel: evalResult.actualOutcomePlainLabel,
+            matched: isHit,
           }
         : pt
     );
@@ -808,6 +864,8 @@ export default function SimWorkspace() {
       ...evalResult.nextState,
       p95Latency: nextP95Ms,
       errorRate: nextErrorRatePct,
+      calibrationPoints: predState.calibrationPoints + (isHit ? 15 : 0),
+      calibrationHits: predState.calibrationHits + (isHit ? 1 : 0),
       telemetryHistory: syncedHistory,
     };
 
@@ -816,7 +874,7 @@ export default function SimWorkspace() {
     setLastEvalPlainSummary(evalResult.plainSummary);
 
     // Record real mistake telemetry (wrong predictions & destructive/wrong-target actions)
-    if (!evalResult.predictionMatched) {
+    if (!isHit) {
       setWrongPredictionsCount((c) => c + 1);
       const isMitigation =
         pendingAction.kind === "patch" ||
@@ -842,17 +900,12 @@ export default function SimWorkspace() {
       setDestructiveActionsCount((c) => c + 1);
     }
 
-    const modelBadge =
-      engineSource === "fine-tuned-llm" && modelResult
-        ? ` · LLM Physics: ${modelResult.model_id} (${Math.round(modelConfidence * 100)}% conf)`
-        : ` · Fallback (${accuracyPct}% acc)`;
-
-    const calibrationTag = evalResult.predictionMatched
-      ? `[CALIBRATION +15 pts${modelBadge}] ${evalReason}`
-      : `[CALIBRATION${modelBadge}] Hypothesized "${chosenLabel}" — ${evalReason}`;
-    const plainCalibrationTag = evalResult.predictionMatched
+    const calibrationTag = isHit
+      ? `[CALIBRATION +15 pts · ${accuracyPct}% acc] ${evalReason}`
+      : `[CALIBRATION +0 pts · ${accuracyPct}% acc] Missed prediction: expected "${chosenLabel}", actual was "${evalResult.actualOutcomeLabel}" — ${evalReason}`;
+    const plainCalibrationTag = isHit
       ? `[CALIBRATION +15 pts] Spot on: "${chosenPlainLabel}". ${evalResult.plainSummary}`
-      : `[CALIBRATION] You guessed "${chosenPlainLabel}", but actually: "${evalResult.actualOutcomePlainLabel}". ${evalResult.plainSummary}`;
+      : `[CALIBRATION +0 pts] Missed prediction: you expected "${chosenPlainLabel}", actual was "${evalResult.actualOutcomePlainLabel}". ${evalResult.plainSummary}`;
 
     // Append structured causal lineage node to trajectoryHistory
     const newTrajectoryNode: TrajectoryNode = {
@@ -885,7 +938,7 @@ export default function SimWorkspace() {
         actionKind: evalResult.actionKind,
         hypothesis: chosenLabel,
         actualOutcome: evalResult.actualOutcomeLabel,
-        predictionMatched: evalResult.predictionMatched,
+        predictionMatched: isHit,
         errorRateAfter: nextErrorRatePct,
         p95LatencyAfter: nextP95Ms,
         summary: evalReason,

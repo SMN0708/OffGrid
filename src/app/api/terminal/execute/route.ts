@@ -4,9 +4,14 @@ import {
   formatDynamicCliOutput,
   getPredictionChoices,
   getScenarioBottleneck,
-  validateCommandTargetAndFlags,
   type PredictionEngineState,
 } from "@/lib/predictionEngine";
+import {
+  applyPipeChain,
+  executeSreShellCommand,
+  splitPipeStages,
+  validateShellCommand,
+} from "@/lib/sreShell";
 import {
   classifyStateDeltaType,
   type InferenceSource,
@@ -339,9 +344,9 @@ function buildDeterministicTrajectoryFallback(
   body: TerminalExecuteRequest,
   modelId: string
 ): TerminalExecuteResponse {
-  // 1. Strict hostname, subcommand & flag validation — NEVER hallucinate clues for bogus targets!
+  // 1. Strict binary, subcommand, flag, hostname, file, SQL & pipe validation gate FIRST
   if (!body.is_config_patch) {
-    const strictCheck = validateCommandTargetAndFlags(body.cli_command);
+    const strictCheck = validateShellCommand(body.cli_command);
     if (!strictCheck.valid) {
       return {
         stdout:
@@ -365,7 +370,8 @@ function buildDeterministicTrajectoryFallback(
     ? body.trajectoryHistory
     : [];
   const bn = body.bottleneckNode || getScenarioBottleneck(body.scenarioId);
-  const actionKind = classifyRawInput(body.cli_command, {
+  const baseCommand = splitPipeStages(body.cli_command)[0] ?? body.cli_command;
+  const actionKind = classifyRawInput(baseCommand, {
     isValidConfigPatch: body.is_valid_config_patch,
     isInvalidConfigPatch: body.is_invalid_config_patch,
   });
@@ -464,14 +470,44 @@ function buildDeterministicTrajectoryFallback(
     telemetryHistory: [],
   };
 
-  const dyn = formatDynamicCliOutput(syntheticState, body.cli_command);
-  const stdout = dyn.recognized
-    ? dyn.output
-    : stateDeltaType === "recovery"
-    ? `[OK] Applied '${body.cli_command}' — p95=${nextP95}ms, err=${nextErr}%`
-    : stateDeltaType === "cascade"
-    ? `[ALERT] '${body.cli_command}' escalated blast radius — p95=${nextP95}ms, err=${nextErr}%`
-    : `[INFO] '${body.cli_command}' completed — p95=${nextP95}ms, err=${nextErr}%`;
+  // Layer universal Linux/SRE shell handlers underneath scenario mitigation/cascade rules
+  const shellRes =
+    !body.is_config_patch && actionKind === "diagnostic"
+      ? executeSreShellCommand({
+          rawInput: body.cli_command,
+          scenarioId: body.scenarioId,
+          scenarioCode: body.scenarioCode,
+          bottleneckNode: bn,
+          p95Ms: nextP95,
+          errorRatePct: nextErr,
+          activeConnections: body.active_connections ?? 1200,
+        })
+      : { handled: false, valid: true, stdout: "" };
+
+  const dyn = formatDynamicCliOutput(syntheticState, baseCommand);
+  const lowerFull = body.cli_command.trim().toLowerCase();
+  let stdout = "";
+  if (/redis-cli\s+acl\s+setuser\b/.test(lowerFull)) {
+    const aclLines = [
+      "OK — Redis ACL guardrail applied (blocked O(N) KEYS; allowed O(1) EXISTS/GET).",
+    ];
+    if (/statuspage\s+resolve\b/.test(lowerFull)) {
+      aclLines.push(
+        `[STATUSPAGE] Incident ${body.scenarioCode} marked RESOLVED — RCA attached & guardrails verified (p95=${nextP95}ms, err=${nextErr}%).`
+      );
+    }
+    stdout = aclLines.join("\n");
+  } else if (shellRes.handled) {
+    stdout = shellRes.stdout;
+  } else if (dyn.recognized) {
+    stdout = applyPipeChain(dyn.output, body.cli_command);
+  } else if (stateDeltaType === "recovery") {
+    stdout = `[OK] Applied '${body.cli_command}' — p95=${nextP95}ms, err=${nextErr}%`;
+  } else if (stateDeltaType === "cascade") {
+    stdout = `[ALERT] '${body.cli_command}' escalated blast radius — p95=${nextP95}ms, err=${nextErr}%`;
+  } else {
+    stdout = `[INFO] '${body.cli_command}' completed — p95=${nextP95}ms, err=${nextErr}%`;
+  }
 
   return {
     stdout,
