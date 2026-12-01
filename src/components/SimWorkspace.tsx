@@ -35,6 +35,8 @@ import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
 import {
   createInitialPredictionState,
   evaluateAction,
+  formatDynamicCliOutput,
+  validateCliCommand,
   type PredictionChoice,
   type PredictionEngineState,
 } from "@/lib/predictionEngine";
@@ -123,6 +125,7 @@ export default function SimWorkspace() {
   const [conceptsOpen, setConceptsOpen] = useState(initialMode === "guided");
   const [labStarted, setLabStarted] = useState(initialMode !== "guided");
   const [showCommandHints, setShowCommandHints] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
     return createInitialPredictionState(sc, sc.nodes[sc.startNodeId]);
@@ -196,37 +199,141 @@ export default function SimWorkspace() {
     return () => clearInterval(timer);
   }, [isTerminal, session.mode, labStarted]);
 
-  // Number keys trigger runbook actions when not typing
+  // Ref keeps latest locked-prediction executor accessible to global keyboard shortcuts
+  const executeLockedRef = useRef<() => void>(() => {});
+
+  // Global keyboard-first navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (
-        isTerminal ||
-        needsExplainBack ||
-        currentNode.configPatch ||
-        pendingAction ||
-        e.metaKey ||
-        e.ctrlKey ||
-        e.altKey
-      )
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isTyping =
+        tag === "INPUT" || tag === "TEXTAREA" || Boolean(target?.isContentEditable);
+
+      // Ctrl+K / Cmd+K always focuses terminal CLI input
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowShortcutsModal(false);
+        inputRef.current?.focus();
         return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-      const idx = Number(e.key) - 1;
-      const choice = shuffledChoices[idx];
-      if (choice) {
-        setLabStarted(true);
-        setSelectedPrediction(null);
-        setPendingAction({
-          kind: "choice",
-          choiceId: choice.id,
-          rawInput: choice.commandEquivalent,
-          label: choice.label,
-        });
+      }
+
+      // Escape always closes modal or cancels Prediction Gate and returns focus to terminal
+      if (e.key === "Escape") {
+        if (showShortcutsModal) {
+          e.preventDefault();
+          setShowShortcutsModal(false);
+          return;
+        }
+        if (pendingAction) {
+          e.preventDefault();
+          setPendingAction(null);
+          setSelectedPrediction(null);
+          setTimeout(() => inputRef.current?.focus(), 0);
+          return;
+        }
+        return;
+      }
+
+      // Ignore all other shortcuts while typing in an input or textarea
+      if (isTyping) return;
+
+      // '?' toggles Keyboard Shortcuts cheat-sheet modal
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setShowShortcutsModal((v) => !v);
+        return;
+      }
+
+      if (showShortcutsModal) return;
+
+      // '/' focuses terminal CLI input
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        inputRef.current?.focus();
+        return;
+      }
+
+      // Prediction Gate shortcuts: 1/2/3 select prediction, Enter locks & executes
+      if (pendingAction && !isTerminal) {
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (e.key === "1") {
+            e.preventDefault();
+            setSelectedPrediction("latency_drops");
+            return;
+          }
+          if (e.key === "2") {
+            e.preventDefault();
+            setSelectedPrediction("no_change");
+            return;
+          }
+          if (e.key === "3") {
+            e.preventDefault();
+            setSelectedPrediction("cascading_spike");
+            return;
+          }
+          if (e.key === "Enter" && selectedPrediction) {
+            e.preventDefault();
+            executeLockedRef.current();
+            return;
+          }
+        }
+        return;
+      }
+
+      // 'h' toggles terminal Command Hints bar
+      if (
+        (e.key === "h" || e.key === "H") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isTerminal
+      ) {
+        e.preventDefault();
+        setShowCommandHints((v) => !v);
+        return;
+      }
+
+      // Alt+1 through Alt+4 selects mitigation option 1–4 and opens Prediction Gate
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !isTerminal &&
+        !needsExplainBack &&
+        !currentNode.configPatch
+      ) {
+        const digitMatch = e.code.match(/^Digit([1-4])$/);
+        const rawDigit = digitMatch ? digitMatch[1] : e.key;
+        if (["1", "2", "3", "4"].includes(rawDigit)) {
+          const idx = Number(rawDigit) - 1;
+          const choice = shuffledChoices[idx];
+          if (choice) {
+            e.preventDefault();
+            setLabStarted(true);
+            setSelectedPrediction(null);
+            setPendingAction({
+              kind: "choice",
+              choiceId: choice.id,
+              rawInput: choice.commandEquivalent,
+              label: choice.label,
+            });
+          }
+        }
       }
     };
+
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isTerminal, needsExplainBack, currentNode.configPatch, pendingAction, shuffledChoices]);
+  }, [
+    isTerminal,
+    needsExplainBack,
+    currentNode.configPatch,
+    pendingAction,
+    selectedPrediction,
+    showShortcutsModal,
+    shuffledChoices,
+  ]);
 
   // Stop audio on unmount
   useEffect(() => {
@@ -285,6 +392,44 @@ export default function SimWorkspace() {
     setLabStarted(true);
     const lower = trimmed.toLowerCase();
 
+    // Validate command syntax/family BEFORE opening the Prediction Gate
+    const nodeCommands = [
+      ...currentNode.availableCommands.flatMap((c) => [
+        c.command,
+        ...(c.aliases ?? []),
+      ]),
+      ...currentNode.choices.map((ch) => ch.commandEquivalent),
+    ];
+    const validation = validateCliCommand(trimmed, nodeCommands);
+    if (!validation.valid) {
+      const ts = new Date().toTimeString().slice(0, 8);
+      setSession((prev) => ({
+        ...prev,
+        commandsRun: [...prev.commandsRun, trimmed],
+        terminalLines: [
+          ...prev.terminalLines,
+          {
+            id: `in-inv-${Date.now()}`,
+            type: "input",
+            text: `$ ${trimmed}`,
+            timestamp: ts,
+          },
+          {
+            id: `err-inv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            type: "error",
+            text:
+              validation.error ||
+              `bash: ${trimmed.split(/\s+/)[0]}: command not found`,
+            timestamp: ts,
+          },
+        ],
+      }));
+      setCliInput("");
+      setHistoryIdx(-1);
+      inputRef.current?.focus();
+      return;
+    }
+
     // Utility commands run immediately without triggering the Prediction Gate
     if (lower === "clear" || lower === "help" || lower === "?" || lower === "status" || lower === "ls") {
       const { session: nextSession } = executeTerminalCommand(session, trimmed);
@@ -295,7 +440,7 @@ export default function SimWorkspace() {
       return;
     }
 
-    // Pause at Prediction Gate before running any diagnostic, patch, or destructive CLI command
+    // Pause at Prediction Gate before running any valid diagnostic, patch, or destructive CLI command
     setSelectedPrediction(null);
     setPendingAction({
       kind: "command",
@@ -304,6 +449,7 @@ export default function SimWorkspace() {
     });
     setCliInput("");
     setHistoryIdx(-1);
+    inputRef.current?.blur();
   };
 
   const handleRequestChoice = (choice: BranchChoice) => {
@@ -409,9 +555,31 @@ export default function SimWorkspace() {
           session,
           pendingAction.rawInput
         );
-        const finalSession = triggeredChoiceId
+        let finalSession = triggeredChoiceId
           ? applyDecision(nextSession, triggeredChoiceId)
           : nextSession;
+
+        // If scenario command table didn't recognize it, run state-aware CLI command-family parser
+        const lastLine = finalSession.terminalLines[finalSession.terminalLines.length - 1];
+        if (
+          !triggeredChoiceId &&
+          lastLine?.type === "error" &&
+          lastLine.text.includes("command not recognized")
+        ) {
+          const dynamic = formatDynamicCliOutput(evalResult.nextState, pendingAction.rawInput);
+          finalSession = {
+            ...finalSession,
+            terminalLines: [
+              ...finalSession.terminalLines.slice(0, -1),
+              {
+                id: `dyn-${Date.now()}`,
+                type: dynamic.recognized ? "output" : "error",
+                text: dynamic.output,
+                timestamp: ts,
+              },
+            ],
+          };
+        }
 
         setSession({
           ...finalSession,
@@ -510,6 +678,7 @@ export default function SimWorkspace() {
     setSelectedPrediction(null);
     inputRef.current?.focus();
   };
+  executeLockedRef.current = handleExecuteLockedPrediction;
 
   const handleCheckMentalModel = async () => {
     if (!currentNode.explainBack || explainChecking) return;
@@ -828,250 +997,272 @@ export default function SimWorkspace() {
 
       {/* Workspace */}
       <main className="flex-1 min-h-0 grid gap-4 px-5 pb-5 lg:grid-cols-[minmax(300px,28%)_minmax(0,1fr)_minmax(320px,28%)]">
-        {/* Logs + clues */}
-        <section className={`${card} min-h-[320px] lg:min-h-0 flex flex-col overflow-hidden`}>
-          <div className="px-4 pt-4 pb-2 flex items-center justify-between">
-            <h2 className="text-sm font-extrabold">What the system is saying</h2>
-            <span className="font-mono tabular-nums text-xs text-[#24112B]/50">
-              {filteredLogs.length}
-            </span>
-          </div>
-          <div className="px-4 pb-2 flex items-center gap-1.5 flex-wrap">
-            {(["ALL", "CRITICAL", "ERROR", "WARN", "INFO"] as const).map((sev) => (
+        {/* Left Column: 2 stacked cards — Logs (~55%) on top, Live Topology & Telemetry Curve (~45%) below */}
+        <div className="min-h-[520px] lg:min-h-0 flex flex-col gap-4">
+          <section className={`${card} flex-[55] min-h-[260px] lg:min-h-0 flex flex-col overflow-hidden`}>
+            <div className="px-4 pt-4 pb-2 flex items-center justify-between">
+              <h2 className="text-sm font-extrabold">What the system is saying</h2>
+              <span className="font-mono tabular-nums text-xs text-[#24112B]/50">
+                {filteredLogs.length}
+              </span>
+            </div>
+            <div className="px-4 pb-2 flex items-center gap-1.5 flex-wrap">
+              {(["ALL", "CRITICAL", "ERROR", "WARN", "INFO"] as const).map((sev) => (
+                <button
+                  key={sev}
+                  type="button"
+                  onClick={() => setLogFilter(sev)}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                    logFilter === sev
+                      ? "bg-[#24112B] text-white"
+                      : "bg-[#F3EEFF] text-[#24112B]/70 hover:bg-[#E8DFFF]"
+                  }`}
+                >
+                  {sev === "ALL" ? "All" : sevTag[sev].tag}
+                </button>
+              ))}
+              <input
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Search"
+                className="w-20 rounded-full bg-[#F3EEFF] px-3 py-0.5 text-[11px] placeholder:text-[#24112B]/40 focus:outline-none"
+              />
               <button
-                key={sev}
                 type="button"
-                onClick={() => setLogFilter(sev)}
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                  logFilter === sev
-                    ? "bg-[#24112B] text-white"
+                onClick={() => setPlainOn((v) => !v)}
+                className={`ml-auto rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                  plainOn
+                    ? "bg-[#1F6E58] text-white"
                     : "bg-[#F3EEFF] text-[#24112B]/70 hover:bg-[#E8DFFF]"
                 }`}
               >
-                {sev === "ALL" ? "All" : sevTag[sev].tag}
+                Plain English: {plainOn ? "ON" : "OFF"}
               </button>
-            ))}
-            <input
-              value={logSearch}
-              onChange={(e) => setLogSearch(e.target.value)}
-              placeholder="Search"
-              className="w-20 rounded-full bg-[#F3EEFF] px-3 py-0.5 text-[11px] placeholder:text-[#24112B]/40 focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={() => setPlainOn((v) => !v)}
-              className={`ml-auto rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
-                plainOn
-                  ? "bg-[#1F6E58] text-white"
-                  : "bg-[#F3EEFF] text-[#24112B]/70 hover:bg-[#E8DFFF]"
-              }`}
-            >
-              Plain English: {plainOn ? "ON" : "OFF"}
-            </button>
-          </div>
-          <div className="flex-1 min-h-0 overflow-y-auto px-2 font-mono text-xs leading-5">
-            {filteredLogs.map((log) => (
-              <button
-                key={log.id}
-                type="button"
-                onClick={() => setSelectedLogId(log.id === selectedLogId ? null : log.id)}
-                className={`w-full text-left rounded-xl px-2 py-1.5 flex gap-2 hover:bg-[#F3EEFF]/60 ${
-                  selectedLogId === log.id ? "bg-[#F3EEFF]" : ""
-                }`}
-              >
-                <span className="text-[#24112B]/40 tabular-nums shrink-0">
-                  {log.timestamp.split(".")[0]}
-                </span>
-                <span
-                  className={`h-4 leading-4 px-1.5 rounded-full text-[10px] font-bold shrink-0 ${
-                    sevTag[log.level].cls
-                  }`}
-                >
-                  {sevTag[log.level].tag}
-                </span>
-                <span className="min-w-0 break-words">
-                  <span className="text-[#24112B]/50">{log.service}</span>{" "}
-                  <span className="text-[#24112B]">{log.message}</span>
-                  {plainOn && log.plain && (
-                    <span className="mt-0.5 block font-sans text-xs leading-5 text-[#1F6E58]">
-                      {log.plain}
-                    </span>
-                  )}
-                </span>
-              </button>
-            ))}
-          </div>
-          <div className="shrink-0 max-h-[34%] min-h-[96px] flex flex-col border-t border-[#24112B]/8">
-            <h3 className="px-4 pt-3 pb-1 text-sm font-extrabold">
-              Clues you found ({session.cluesDiscovered.length})
-            </h3>
-            <div className="overflow-y-auto px-4 pb-3 space-y-2 text-xs">
-              {session.cluesDiscovered.length === 0 ? (
-                <p className="text-[#24112B]/50">
-                  Nothing yet. Run a command in the terminal to look for clues.
-                </p>
-              ) : (
-                session.cluesDiscovered.map((clue) => (
-                  <div key={clue.id} className="rounded-2xl bg-[#1F6E58]/8 px-3 py-2">
-                    <div className="font-bold text-[#1F6E58]">{clue.label}</div>
-                    <div className="text-[#24112B]/70 leading-5">{clue.detail}</div>
-                  </div>
-                ))
-              )}
             </div>
-          </div>
-        </section>
-
-        {/* Center column: Live Telemetry Curve + Dark CLI Terminal */}
-        <div className="min-h-[540px] lg:min-h-0 flex flex-col gap-3">
-          <TelemetryCurve state={predState} lastSummary={lastEvalSummary} />
-
-          <section className="flex-1 min-h-[340px] lg:min-h-0 flex flex-col overflow-hidden rounded-3xl bg-[#18181B] text-zinc-300 shadow-[0_6px_24px_-12px_rgba(36,17,43,0.4)]">
-            <div className="shrink-0 h-10 flex items-center justify-between gap-2 px-4 border-b border-white/10 text-xs">
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-zinc-400">terminal</span>
-                {!isTerminal && (
-                  <button
-                    type="button"
-                    onClick={() => setShowCommandHints((v) => !v)}
-                    className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-200 hover:bg-white/20 transition"
-                  >
-                    {showCommandHints ? "Hide Command Hints" : "Show Command Hints"}
-                  </button>
-                )}
-              </div>
-              <span className="text-zinc-500 hidden sm:inline">
-                Tab to autocomplete | Up/Down history
-              </span>
-            </div>
-
-            <div
-              onClick={() => inputRef.current?.focus()}
-              className="terminal-scroll flex-1 min-h-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-5 cursor-text"
-            >
-              {session.terminalLines.map((line) => (
-                <pre
-                  key={line.id}
-                  className={`whitespace-pre-wrap break-words mb-1 ${
-                    line.type === "input"
-                      ? "text-zinc-100"
-                      : line.type === "system"
-                      ? "text-zinc-500"
-                      : line.type === "error"
-                      ? "text-red-400"
-                      : line.type === "success"
-                      ? "text-emerald-300 border-l border-emerald-400/50 pl-2"
-                      : "text-zinc-400"
-                  }`}
-                >
-                  {line.text}
-                </pre>
-              ))}
-              <div ref={terminalEndRef} />
-            </div>
-
-            {/* Prediction Gate (pauses execution until user locks prediction) */}
-            {pendingAction && !isTerminal && (
-              <div className="shrink-0 border-t border-amber-400/30 bg-[#22222A] px-4 py-3 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
-                    Prediction Gate — Before Running
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPendingAction(null);
-                      setSelectedPrediction(null);
-                    }}
-                    className="text-[11px] text-zinc-400 hover:text-zinc-100"
-                  >
-                    Cancel
-                  </button>
-                </div>
-                <p className="font-mono text-xs text-zinc-100 truncate">
-                  {pendingAction.kind === "patch"
-                    ? `Apply patch: ${pendingAction.submission.filename}`
-                    : pendingAction.label}
-                </p>
-                <div className="grid sm:grid-cols-3 gap-1.5">
-                  {PREDICTION_OPTIONS.map((opt) => {
-                    const active = selectedPrediction === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setSelectedPrediction(opt.id)}
-                        className={`rounded-xl px-2.5 py-2 text-left transition border ${
-                          active
-                            ? "border-emerald-400 bg-emerald-500/15 text-white"
-                            : "border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10"
-                        }`}
-                      >
-                        <span className="block text-[11px] font-bold">{opt.label}</span>
-                        <span className="block text-[10px] text-zinc-400">{opt.hint}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-2 font-mono text-xs leading-5">
+              {filteredLogs.map((log) => (
                 <button
+                  key={log.id}
                   type="button"
-                  disabled={!selectedPrediction}
-                  onClick={handleExecuteLockedPrediction}
-                  className="w-full rounded-full bg-emerald-500 px-4 py-2 text-xs font-bold text-black hover:bg-emerald-400 disabled:opacity-40 transition"
+                  onClick={() => setSelectedLogId(log.id === selectedLogId ? null : log.id)}
+                  className={`w-full text-left rounded-xl px-2 py-1.5 flex gap-2 hover:bg-[#F3EEFF]/60 ${
+                    selectedLogId === log.id ? "bg-[#F3EEFF]" : ""
+                  }`}
                 >
-                  Lock Prediction &amp; Execute
-                </button>
-              </div>
-            )}
-
-            {/* Toggleable Command Chips (hidden by default so terminal stays blank & authentic) */}
-            {!isTerminal && showCommandHints && !pendingAction && (
-              <div className="shrink-0 max-h-[34%] overflow-y-auto border-t border-white/10 px-2 py-2">
-                <div className="px-2 pb-1 text-[11px] font-semibold text-zinc-500">
-                  Command hints (click to queue)
-                </div>
-                {rowsToShow.map((c) => (
-                  <button
-                    key={c.command}
-                    type="button"
-                    onClick={() => handleRunCommand(c.command)}
-                    className="w-full text-left rounded-xl px-2 py-1.5 hover:bg-white/5"
+                  <span className="text-[#24112B]/40 tabular-nums shrink-0">
+                    {log.timestamp.split(".")[0]}
+                  </span>
+                  <span
+                    className={`h-4 leading-4 px-1.5 rounded-full text-[10px] font-bold shrink-0 ${
+                      sevTag[log.level].cls
+                    }`}
                   >
-                    <span className="block font-mono text-xs text-zinc-100">
-                      $ {c.command}
-                    </span>
-                    <span className="block text-[11px] leading-4 text-zinc-500">
-                      {c.description}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="shrink-0 h-11 flex items-center gap-2 px-4 border-t border-white/10 font-mono text-xs">
-              <span className="text-emerald-400">$</span>
-              <input
-                ref={inputRef}
-                type="text"
-                onFocus={() => setLabStarted(true)}
-                disabled={isTerminal || Boolean(pendingAction)}
-                value={cliInput}
-                onChange={(e) => setCliInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                spellCheck={false}
-                autoComplete="off"
-                placeholder={
-                  isTerminal
-                    ? "incident closed"
-                    : pendingAction
-                    ? "lock your prediction above to run..."
-                    : "type a command (e.g. kubectl get pods, redis-cli info clients, help)"
-                }
-                className="flex-1 bg-transparent text-zinc-100 caret-emerald-400 placeholder:text-zinc-600 focus:outline-none disabled:opacity-50"
-              />
+                    {sevTag[log.level].tag}
+                  </span>
+                  <span className="min-w-0 break-words">
+                    <span className="text-[#24112B]/50">{log.service}</span>{" "}
+                    <span className="text-[#24112B]">{log.message}</span>
+                    {plainOn && log.plain && (
+                      <span className="mt-0.5 block font-sans text-xs leading-5 text-[#1F6E58]">
+                        {log.plain}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              ))}
             </div>
           </section>
+
+          <TelemetryCurve
+            state={predState}
+            lastSummary={lastEvalSummary}
+            className="flex-[45] min-h-[220px] lg:min-h-0"
+          />
         </div>
+
+        {/* Center Column: Full-Height Dark CLI Terminal */}
+        <section className="min-h-[520px] lg:min-h-0 flex flex-col overflow-hidden rounded-3xl bg-[#18181B] text-zinc-300 shadow-[0_6px_24px_-12px_rgba(36,17,43,0.4)]">
+          <div className="shrink-0 h-10 flex items-center justify-between gap-2 px-4 border-b border-white/10 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-zinc-400">terminal</span>
+              {!isTerminal && (
+                <button
+                  type="button"
+                  onClick={() => setShowCommandHints((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-200 hover:bg-white/20 transition"
+                >
+                  <span>{showCommandHints ? "Hide Command Hints" : "Show Command Hints"}</span>
+                  <kbd className="rounded bg-black/40 px-1 py-0.2 font-mono text-[10px] text-zinc-400">
+                    h
+                  </kbd>
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2.5 text-zinc-500">
+              <span className="hidden xl:inline">
+                Tab to autocomplete | Up/Down history
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(true)}
+                className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-white/15 transition"
+                title="Keyboard shortcuts"
+              >
+                <span>Keys</span>
+                <kbd className="rounded bg-black/40 px-1 font-mono text-[10px] text-zinc-300">
+                  ?
+                </kbd>
+              </button>
+            </div>
+          </div>
+
+          <div
+            onClick={() => inputRef.current?.focus()}
+            className="terminal-scroll flex-1 min-h-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-5 cursor-text"
+          >
+            {session.terminalLines.map((line) => (
+              <pre
+                key={line.id}
+                className={`whitespace-pre-wrap break-words mb-1 ${
+                  line.type === "input"
+                    ? "text-zinc-100"
+                    : line.type === "system"
+                    ? "text-zinc-500"
+                    : line.type === "error"
+                    ? "text-red-400"
+                    : line.type === "success"
+                    ? "text-emerald-300 border-l border-emerald-400/50 pl-2"
+                    : "text-zinc-400"
+                }`}
+              >
+                {line.text}
+              </pre>
+            ))}
+            <div ref={terminalEndRef} />
+          </div>
+
+          {/* Prediction Gate (pauses execution until user locks prediction) */}
+          {pendingAction && !isTerminal && (
+            <div className="shrink-0 border-t border-amber-400/30 bg-[#22222A] px-4 py-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
+                  Prediction Gate — Before Running
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingAction(null);
+                    setSelectedPrediction(null);
+                    setTimeout(() => inputRef.current?.focus(), 0);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-100"
+                >
+                  <span>Cancel</span>
+                  <kbd className="rounded bg-black/40 border border-white/10 px-1 font-mono text-[10px]">
+                    Esc
+                  </kbd>
+                </button>
+              </div>
+              <p className="font-mono text-xs text-zinc-100 truncate">
+                {pendingAction.kind === "patch"
+                  ? `Apply patch: ${pendingAction.submission.filename}`
+                  : pendingAction.label}
+              </p>
+              <div className="grid sm:grid-cols-3 gap-1.5">
+                {PREDICTION_OPTIONS.map((opt, idx) => {
+                  const active = selectedPrediction === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSelectedPrediction(opt.id)}
+                      className={`rounded-xl px-2.5 py-2 text-left transition border ${
+                        active
+                          ? "border-emerald-400 bg-emerald-500/15 text-white"
+                          : "border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      <span className="flex items-center justify-between gap-1 text-[11px] font-bold">
+                        <span>{opt.label}</span>
+                        <kbd className="rounded bg-black/40 border border-white/15 px-1 font-mono text-[10px] text-zinc-300">
+                          {idx + 1}
+                        </kbd>
+                      </span>
+                      <span className="block text-[10px] text-zinc-400 mt-0.5">{opt.hint}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={!selectedPrediction}
+                onClick={handleExecuteLockedPrediction}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-emerald-500 px-4 py-2 text-xs font-bold text-black hover:bg-emerald-400 disabled:opacity-40 transition"
+              >
+                <span>Lock Prediction &amp; Execute</span>
+                <kbd className="rounded bg-black/15 px-1.5 py-0.5 font-mono text-[10px] font-bold">
+                  Enter
+                </kbd>
+              </button>
+            </div>
+          )}
+
+          {/* Toggleable Command Chips (hidden by default so terminal stays blank & authentic) */}
+          {!isTerminal && showCommandHints && !pendingAction && (
+            <div className="shrink-0 max-h-[34%] overflow-y-auto border-t border-white/10 px-2 py-2">
+              <div className="px-2 pb-1 text-[11px] font-semibold text-zinc-500">
+                Command hints (click to queue)
+              </div>
+              {rowsToShow.map((c) => (
+                <button
+                  key={c.command}
+                  type="button"
+                  onClick={() => handleRunCommand(c.command)}
+                  className="w-full text-left rounded-xl px-2 py-1.5 hover:bg-white/5"
+                >
+                  <span className="block font-mono text-xs text-zinc-100">
+                    $ {c.command}
+                  </span>
+                  <span className="block text-[11px] leading-4 text-zinc-500">
+                    {c.description}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="shrink-0 h-11 flex items-center gap-2 px-4 border-t border-white/10 font-mono text-xs">
+            <span className="text-emerald-400">$</span>
+            <input
+              ref={inputRef}
+              type="text"
+              onFocus={() => setLabStarted(true)}
+              disabled={isTerminal || Boolean(pendingAction)}
+              value={cliInput}
+              onChange={(e) => setCliInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder={
+                isTerminal
+                  ? "incident closed"
+                  : pendingAction
+                  ? "lock your prediction above (1/2/3 + Enter)..."
+                  : "type a command (e.g. kubectl get pods, redis-cli info, top, ss -s)"
+              }
+              className="flex-1 bg-transparent text-zinc-100 caret-emerald-400 placeholder:text-zinc-600 focus:outline-none disabled:opacity-50"
+            />
+            {!isTerminal && !pendingAction && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[10px] text-zinc-500 shrink-0">
+                Press
+                <kbd className="rounded bg-white/10 border border-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                  /
+                </kbd>
+                to focus
+              </span>
+            )}
+          </div>
+        </section>
 
         {/* Action rail */}
         <section className="min-h-0 flex flex-col gap-4 lg:overflow-y-auto">
@@ -1303,9 +1494,9 @@ export default function SimWorkspace() {
                       onClick={() => handleRequestChoice(choice)}
                       className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] disabled:cursor-not-allowed transition flex items-start gap-3"
                     >
-                      <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-[#24112B] text-[11px] font-bold text-white flex items-center justify-center">
-                        {i + 1}
-                      </span>
+                      <kbd className="mt-0.5 shrink-0 rounded-lg border border-[#24112B]/15 bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#24112B] shadow-sm">
+                        Alt+{i + 1}
+                      </kbd>
                       <span className="min-w-0 flex-1">
                         <span className="block text-sm font-bold leading-5">
                           {choice.label}
@@ -1374,6 +1565,57 @@ export default function SimWorkspace() {
           )}
         </section>
       </main>
+
+      {/* Keyboard Shortcuts Cheat-Sheet Modal */}
+      {showShortcutsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-[#24112B]/50 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowShortcutsModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-[#24112B]">
+                Keyboard Shortcuts
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="rounded-full bg-[#F3EEFF] px-2.5 py-1 text-xs font-bold text-[#24112B] hover:bg-[#E8DFFF]"
+              >
+                Esc
+              </button>
+            </div>
+            <dl className="space-y-2 text-xs">
+              {(
+                [
+                  ["/ or Ctrl+K", "Focus terminal CLI input"],
+                  ["1 / 2 / 3", "Select prediction when Prediction Gate is open"],
+                  ["Enter", "Lock Prediction & Execute"],
+                  ["Esc", "Cancel Prediction Gate & return to terminal"],
+                  ["Alt+1 .. Alt+4", "Select mitigation option 1–4"],
+                  ["h", "Toggle terminal Command Hints bar"],
+                  ["?", "Toggle this shortcuts cheat-sheet"],
+                ] as const
+              ).map(([keys, desc]) => (
+                <div
+                  key={keys}
+                  className="flex items-center justify-between gap-3 rounded-2xl bg-[#F6F5F9] px-3 py-2"
+                >
+                  <dt className="text-[#24112B]/80">{desc}</dt>
+                  <dd className="shrink-0">
+                    <kbd className="rounded-lg border border-[#24112B]/15 bg-white px-2 py-0.5 font-mono text-[11px] font-bold text-[#24112B]">
+                      {keys}
+                    </kbd>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

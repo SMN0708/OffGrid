@@ -369,10 +369,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c1-inspect-redis",
-            label: "Rule out Postgres & investigate the Redis cache pool next",
+            label: "Shift diagnostics to the Redis cache layer",
             commandEquivalent: "redis-cli ping && echo 'switching focus to redis-idempotency-0'",
             impactSummary:
-              "Moves to Step 2 to inspect why Redis is pegged at 99% CPU and exhausting the 500-lane pool.",
+              "Focus inspection on redis-idempotency-0 client connections and slowlog metrics.",
             riskLevel: "low",
             nextNodeId: "stage-2-redis-pool",
             metricDelta: { errorRate: 0, p99LatencyMs: 0, uptimeScore: 0 },
@@ -384,10 +384,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c1-restart-pods",
-            label: "Force a rolling restart of all checkout-api pods right now",
+            label: "Trigger rolling restart of checkout-api pods",
             commandEquivalent: "kubectl rollout restart deployment/checkout-api",
             impactSummary:
-              "Fresh pods still run the same code and reconnect all at once, making Redis saturation worse.",
+              "Recycle all checkout-api deployment pods to flush in-memory pools and sockets.",
             riskLevel: "high",
             nextNodeId: "stage-2-thundering-herd",
             metricDelta: {
@@ -405,10 +405,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c1-failover-pg",
-            label: "Fail over Postgres primary to a bigger database instance",
+            label: "Trigger primary database failover to standby instance",
             commandEquivalent: "rds-ctl failover --cluster=pg-primary-01 --class=r6g.8xlarge",
             impactSummary:
-              "Causes a 60-second write blackout even though Postgres was already healthy at 18ms p95.",
+              "Promote an r6g.8xlarge PostgreSQL standby to primary and re-route database writes.",
             riskLevel: "high",
             nextNodeId: "stage-2-redis-pool",
             metricDelta: {
@@ -524,10 +524,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c2-check-diff",
-            label: "Check the latest code deploy to see where `KEYS idemp:upi:*` came from",
+            label: "Inspect recent checkout-api deployment commits",
             commandEquivalent: "git log -1 --oneline",
             impactSummary:
-              "Moves to Step 3 to inspect the recent release diff before touching production.",
+              "Review commit history and recent diffs for changes touching Redis key lookups.",
             riskLevel: "low",
             nextNodeId: "stage-3-code-diff",
             metricDelta: { errorRate: 0, p99LatencyMs: 0 },
@@ -539,10 +539,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c2-bypass-idempotency",
-            label: "Turn off the duplicate-payment Redis check to relieve load",
+            label: "Disable upi_idempotency feature flag",
             commandEquivalent: "curl -X POST http://flags.internal/v1/upi_idempotency=off",
             impactSummary:
-              "Drops Redis load right away, but retrying shoppers immediately get charged twice.",
+              "Bypass Redis idempotency checks on checkout-api to reduce cache request volume.",
             riskLevel: "high",
             nextNodeId: "stage-3-duplicate-debits",
             metricDelta: {
@@ -640,9 +640,9 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c2h-check-diff",
-            label: "Stop restarting and inspect the recent code deploy (`git diff`)",
+            label: "Inspect recent checkout-api deployment diff",
             commandEquivalent: "git log -1 --oneline",
-            impactSummary: "Moves to Step 3 so you can verify the buggy commit and roll back cleanly.",
+            impactSummary: "Examine commit history for v2.18.4 changes to isolate active Redis query patterns.",
             riskLevel: "low",
             nextNodeId: "stage-3-code-diff",
             metricDelta: { errorRate: -4.0, p99LatencyMs: -600, uptimeScore: 4.0 },
@@ -653,10 +653,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c2h-flushall",
-            label: "Run `redis-cli FLUSHALL` to wipe Redis memory and free connections",
+            label: "Execute redis-cli FLUSHALL on cache cluster",
             commandEquivalent: "redis-cli FLUSHALL",
             impactSummary:
-              "Erases every live payment receipt during peak traffic, causing mass double charges.",
+              "Clear all keys and memory from redis-idempotency-0 to reclaim connection slots.",
             riskLevel: "high",
             nextNodeId: "terminal-catastrophic",
             metricDelta: { errorRate: 25, revenueAtRiskUsd: 55000 },
@@ -748,10 +748,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c3-prep-rollback",
-            label: "Confirm v2.18.4 is the root cause & move to rollback mitigation",
+            label: "Review rollout history for checkout-api v2.18.3",
             commandEquivalent: "kubectl rollout history deployment/checkout-api",
             impactSummary:
-              "Moves to Step 4 to safely roll back to v2.18.3 without losing payment protection.",
+              "Inspect Kubernetes deployment revision history to prepare a targeted rollback.",
             riskLevel: "low",
             nextNodeId: "stage-4-mitigation",
             metricDelta: { errorRate: 0, p99LatencyMs: 0 },
@@ -763,10 +763,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c3-flushall",
-            label: "Wipe Redis with `redis-cli FLUSHALL` to make `KEYS` scan faster",
+            label: "Run redis-cli FLUSHALL to clear keyspace",
             commandEquivalent: "redis-cli FLUSHALL",
             impactSummary:
-              "Deletes every active payment key in Redis, causing widespread duplicate charges.",
+              "Drop all cached keys in redis-idempotency-0 to reduce keyspace scan size.",
             riskLevel: "high",
             nextNodeId: "terminal-catastrophic",
             metricDelta: { errorRate: 30, revenueAtRiskUsd: 60000 },
@@ -851,10 +851,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c3d-reenable",
-            label: "Re-enable idempotency, queue auto-refunds & move to rollback",
+            label: "Re-enable upi_idempotency flag & launch reconciliation job",
             commandEquivalent: "flags set upi_idempotency=on && ledger refund --window=2m",
             impactSummary:
-              "Stops new double charges right away and moves to Step 4 to roll back v2.18.4.",
+              "Restore Redis duplicate-check guard and initiate ledger refund reconciliation.",
             riskLevel: "low",
             nextNodeId: "stage-4-mitigation",
             metricDelta: { revenueAtRiskUsd: -16000 },
@@ -865,10 +865,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c3d-leave-off",
-            label: "Leave idempotency off until the sale ends and reconcile overnight",
+            label: "Keep upi_idempotency disabled until off-peak window",
             commandEquivalent: "echo 'defer reconciliation to overnight batch'",
             impactSummary:
-              "Allows thousands more double charges—triggers an emergency gateway shutoff.",
+              "Defer duplicate ledger reconciliation to the overnight settlement batch job.",
             riskLevel: "high",
             nextNodeId: "terminal-catastrophic",
             metricDelta: { revenueAtRiskUsd: 65000 },
@@ -980,11 +980,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c4-rollback",
-            label: "Roll back checkout-api to v2.18.3 (revision 41)",
+            label: "Roll back checkout-api deployment to revision 41 (v2.18.3)",
             commandEquivalent:
               "kubectl rollout undo deployment/checkout-api --to-revision=41",
             impactSummary:
-              "Reverts the slow KEYS scan and restores retry jitter while keeping duplicate-payment protection intact.",
+              "Revert checkout-api pods to release v2.18.3 and restore previous lookup behavior.",
             riskLevel: "low",
             nextNodeId: "stage-5-verify",
             metricDelta: {
@@ -1002,10 +1002,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c4-restart-again",
-            label: "Force rolling restart of all pods while staying on v2.18.4",
+            label: "Run rolling restart on checkout-api deployment",
             commandEquivalent: "kubectl rollout restart deployment/checkout-api",
             impactSummary:
-              "Keeps the buggy code running and slams Redis with a thundering herd of reconnects.",
+              "Restart all running checkout-api pods to reset active client connections.",
             riskLevel: "high",
             nextNodeId: "terminal-degraded",
             metricDelta: { errorRate: 10, p99LatencyMs: 1200, uptimeScore: -10 },
@@ -1092,11 +1092,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "c5-lock-acl-rca",
-            label: "Block `KEYS` in Redis ACL & submit Post-Mortem RCA",
+            label: "Restrict KEYS via Redis ACL & publish incident RCA",
             commandEquivalent:
               "redis-cli ACL SETUSER app -keys +exists && statuspage resolve --rca",
             impactSummary:
-              "Permanently prevents slow `KEYS` scans in production and documents the fix for the team.",
+              "Update Redis user ACL permissions and close the status page with an RCA summary.",
             riskLevel: "low",
             nextNodeId: "terminal-resolved",
             metricDelta: {
@@ -1113,10 +1113,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "c5-close-no-guardrail",
-            label: "Close the incident right away without blocking `KEYS` in Redis",
+            label: "Resolve incident ticket immediately",
             commandEquivalent: "statuspage resolve --skip-guardrail",
             impactSummary:
-              "Closes the ticket faster, but another developer could accidentally ship `KEYS *` next week.",
+              "Mark INC-PAY-409 resolved on the status page without modifying Redis ACL rules.",
             riskLevel: "medium",
             nextNodeId: "terminal-degraded",
             metricDelta: { errorRate: -0.1, revenueAtRiskUsd: -300 },
@@ -1377,10 +1377,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "a1-compare-keys",
-            label: "Compare the active signing key in Vault against the public key list",
+            label: "Compare Vault signing keys against public JWKS",
             commandEquivalent: "echo 'comparing vault signing keys vs public jwks'",
             impactSummary:
-              "Moves to Step 2 to check whether Vault or the public key list is missing v2.",
+              "Query Vault transit keys and /.well-known/jwks.json to check key ID alignment.",
             riskLevel: "low",
             nextNodeId: "auth-stage-2",
             metricDelta: { errorRate: 0 },
@@ -1392,10 +1392,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "a1-rotate-v3",
-            label: "Force an emergency third key rotation (v3) in Vault right now",
+            label: "Trigger immediate key rotation to v3 in Vault",
             commandEquivalent: "vault write -f transit/keys/jwt-prod/rotate",
             impactSummary:
-              "Makes the mismatch worse because edge servers still haven't received v2 yet.",
+              "Generate and activate a new signing key version (v3) in Vault KMS.",
             riskLevel: "high",
             nextNodeId: "auth-terminal-degraded",
             metricDelta: { errorRate: 28.0, uptimeScore: -28.0, revenueAtRiskUsd: 11000 },
@@ -1504,10 +1504,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "a2-check-headers",
-            label: "Inspect the HTTP cache headers on `jwks.json` to see what's holding the old copy",
+            label: "Inspect HTTP cache headers on /.well-known/jwks.json",
             commandEquivalent: "echo 'inspecting CDN cache headers on jwks.json'",
             impactSummary:
-              "Moves to Step 3 to check if a CDN edge cache is serving an outdated copy of the key list.",
+              "Query edge response headers for Cache-Control, Age, and X-Cache directives.",
             riskLevel: "low",
             nextNodeId: "auth-stage-3",
             metricDelta: { errorRate: 0 },
@@ -1519,10 +1519,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "a2-restart-auth",
-            label: "Restart the auth-origin servers to force them to re-publish JWKS",
+            label: "Trigger rolling restart on auth-origin deployment",
             commandEquivalent: "kubectl rollout restart deployment/auth-origin",
             impactSummary:
-              "Origin already publishes both keys, so restarting it won't change what the CDN serves.",
+              "Restart origin identity servers to reload signing key configuration.",
             riskLevel: "medium",
             nextNodeId: "auth-stage-3",
             metricDelta: { errorRate: 4.0, p99LatencyMs: 220, uptimeScore: -4.0 },
@@ -1618,10 +1618,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "a3-plan-purge",
-            label: "Root cause confirmed — prepare global CDN purge & lower TTL",
+            label: "Inspect global CDN POP cache state for jwks.json",
             commandEquivalent: "cdnctl status /.well-known/jwks.json",
             impactSummary:
-              "Moves to Step 4 to clear the stale copy across all edge locations and shorten the cache time.",
+              "Check edge node cache consistency across all regions before updating CDN rules.",
             riskLevel: "low",
             nextNodeId: "auth-stage-4",
             metricDelta: { errorRate: 0 },
@@ -1633,10 +1633,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "a3-wait-ttl",
-            label: "Wait for the 24-hour CDN cache to expire on its own",
+            label: "Hold changes and let existing CDN TTL expire",
             commandEquivalent: "echo 'waiting 23 hours for TTL expiry'",
             impactSummary:
-              "Leaves 41% of users locked out for almost a full day—unacceptable outage.",
+              "Allow edge caches to refresh naturally when the current max-age window ends.",
             riskLevel: "high",
             nextNodeId: "auth-terminal-degraded",
             metricDelta: { errorRate: 15, revenueAtRiskUsd: 25000 },
@@ -1744,11 +1744,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "a4-purge-cdn",
-            label: "Purge CDN `jwks.json` globally & lower TTL to `max-age=60`",
+            label: "Purge CDN /.well-known/jwks.json & set max-age=60",
             commandEquivalent:
               "cdnctl purge /.well-known/jwks.json && cdnctl header set max-age=60",
             impactSummary:
-              "Pushes both v1 and v2 keys to all 12 edge regions in seconds with zero forced logouts.",
+              "Invalidate cached JWKS responses across all POPs and shorten Cache-Control TTL.",
             riskLevel: "low",
             nextNodeId: "auth-stage-5",
             metricDelta: {
@@ -1765,10 +1765,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "a4-rotate-v3",
-            label: "Rotate Vault to a third key (v3) instead of purging the CDN",
+            label: "Rotate Vault signing key to v3",
             commandEquivalent: "vault write -f transit/keys/jwt-prod/rotate",
             impactSummary:
-              "Breaks even more sessions because the CDN is still pinned to stale v1.",
+              "Force a new Vault transit key rotation to replace v2 signing tokens.",
             riskLevel: "high",
             nextNodeId: "auth-terminal-degraded",
             metricDelta: { errorRate: 25, uptimeScore: -25 },
@@ -1860,11 +1860,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "a5-enable-2phase-rca",
-            label: "Enable 2-phase key rotation (publish 15m early) & submit RCA",
+            label: "Configure 15m key pre-publish policy & submit RCA",
             commandEquivalent:
               "kms-policy set --prepublish-window=15m && statuspage resolve --rca",
             impactSummary:
-              "Guarantees future key rotations never cause login outages and records the blameless RCA.",
+              "Update KMS rotation policy to pre-publish public keys and publish the incident RCA.",
             riskLevel: "low",
             nextNodeId: "auth-terminal-resolved",
             metricDelta: { errorRate: -0.1, uptimeScore: 0.09 },
@@ -1876,10 +1876,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "a5-close-no-policy",
-            label: "Close the incident without adding 2-phase key rotation",
+            label: "Resolve status page without policy changes",
             commandEquivalent: "statuspage resolve --skip-policy",
             impactSummary:
-              "Finishes faster, but the next scheduled key rotation could trigger the same outage.",
+              "Close INC-AUTH-502 immediately and keep the current KMS rotation schedule.",
             riskLevel: "medium",
             nextNodeId: "auth-terminal-degraded",
             metricDelta: { errorRate: 0 },
@@ -2115,10 +2115,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "db1-inspect-plan",
-            label: "Inspect why that `SELECT` query takes 14 seconds using `EXPLAIN ANALYZE`",
+            label: "Profile slow SELECT query with EXPLAIN ANALYZE",
             commandEquivalent: "echo 'moving to inspect execution plan for orders filter query'",
             impactSummary:
-              "Moves to Step 2 to check whether Postgres is scanning the entire `orders` table instead of using an index.",
+              "Capture the PostgreSQL query execution plan and scan statistics on orders.",
             riskLevel: "low",
             nextNodeId: "db-stage-2",
             metricDelta: { errorRate: 0 },
@@ -2130,10 +2130,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "db1-restart-pg",
-            label: "Reboot the Postgres primary server to clear CPU",
+            label: "Reboot PostgreSQL primary instance",
             commandEquivalent: "rds-ctl reboot --instance=pg-primary-01",
             impactSummary:
-              "Takes checkout 100% offline for 90 seconds, and the same slow query immediately pegs CPU back to 99%.",
+              "Restart pg-primary-01 to clear active sessions and reset database CPU load.",
             riskLevel: "high",
             nextNodeId: "db-terminal-degraded",
             metricDelta: { errorRate: 40, p99LatencyMs: 3000, uptimeScore: -40, revenueAtRiskUsd: 20000 },
@@ -2229,10 +2229,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "db2-stop-queries",
-            label: "Move to clear the stuck queries & disable the filter flag right away",
+            label: "Inspect order_history_filter flag & active PIDs",
             commandEquivalent: "echo 'preparing to terminate stuck PIDs and disable flag'",
             impactSummary:
-              "Moves to Step 3 so checkout recovers immediately before building the new index.",
+              "Review feature flag state and long-running backend process IDs on pg-primary-01.",
             riskLevel: "low",
             nextNodeId: "db-stage-3",
             metricDelta: { errorRate: 0 },
@@ -2244,10 +2244,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "db2-vacuum",
-            label: "Run `VACUUM FULL orders` right now to clean up the table",
+            label: "Execute VACUUM FULL on orders table",
             commandEquivalent: "psql -c 'VACUUM FULL orders;'",
             impactSummary:
-              "`VACUUM FULL` grabs an exclusive lock on the entire `orders` table and blocks every checkout!",
+              "Rewrite and compact the orders table storage to reclaim dead tuples.",
             riskLevel: "high",
             nextNodeId: "db-terminal-catastrophic",
             metricDelta: { errorRate: 55, uptimeScore: -55, revenueAtRiskUsd: 40000 },
@@ -2339,11 +2339,11 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
         choices: [
           {
             id: "db3-terminate-and-flag-off",
-            label: "Turn off `order_history_filter` flag & terminate slow filter PIDs",
+            label: "Disable order_history_filter flag & terminate active filter PIDs",
             commandEquivalent:
               "flags set order_history_filter=off && psql -c \"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%status=$2%'\"",
             impactSummary:
-              "Stops incoming slow queries in 2 seconds and frees Postgres CPU for normal checkouts.",
+              "Switch off the feature flag and signal pg_terminate_backend on active filter queries.",
             riskLevel: "low",
             nextNodeId: "db-stage-4",
             metricDelta: {
@@ -2361,10 +2361,10 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           },
           {
             id: "db3-leave-on-scale",
-            label: "Keep the filter flag ON and add more checkout API pods",
+            label: "Scale cart-checkout-api deployment to 24 replicas",
             commandEquivalent: "kubectl scale deployment/cart-checkout-api --replicas=24",
             impactSummary:
-              "More API pods send even more slow queries to the same jammed database.",
+              "Increase checkout API pod count to handle concurrent incoming cart requests.",
             riskLevel: "high",
             nextNodeId: "db-terminal-degraded",
             metricDelta: { errorRate: 20, revenueAtRiskUsd: 14000 },
@@ -2476,11 +2476,11 @@ ON orders (customer_id);`,
         choices: [
           {
             id: "db4-concurrent-index",
-            label: "Run `CREATE INDEX CONCURRENTLY` on `(customer_id, status, created_at DESC)`",
+            label: "Create composite index with CREATE INDEX CONCURRENTLY",
             commandEquivalent:
               "psql -c 'CREATE INDEX CONCURRENTLY idx_orders_cust_status ON orders (customer_id, status, created_at DESC);'",
             impactSummary:
-              "Builds the fast composite index in the background with zero write locks on live checkouts.",
+              "Build a btree index on (customer_id, status, created_at DESC) using CONCURRENTLY.",
             riskLevel: "low",
             nextNodeId: "db-stage-5",
             metricDelta: {
@@ -2497,11 +2497,11 @@ ON orders (customer_id);`,
           },
           {
             id: "db4-blocking-index",
-            label: "Run standard `CREATE INDEX` (without `CONCURRENTLY`) to build it faster",
+            label: "Create composite index with standard CREATE INDEX",
             commandEquivalent:
               "psql -c 'CREATE INDEX idx_orders_cust_status ON orders (customer_id, status);'",
             impactSummary:
-              "Acquires a ShareLock on `orders`, blocking every shopper's purchase for 3 minutes!",
+              "Run standard CREATE INDEX on (customer_id, status) for faster index build time.",
             riskLevel: "high",
             nextNodeId: "db-terminal-degraded",
             metricDelta: { errorRate: 45, p99LatencyMs: 6500, uptimeScore: -45, revenueAtRiskUsd: 24000 },
@@ -2588,11 +2588,11 @@ ON orders (customer_id);`,
         choices: [
           {
             id: "db5-enable-rca",
-            label: "Re-enable filter flag, add CI `EXPLAIN` check & submit RCA",
+            label: "Re-enable filter flag, add CI EXPLAIN policy & submit RCA",
             commandEquivalent:
               "flags set order_history_filter=on && ci policy add require-explain && statuspage resolve --rca",
             impactSummary:
-              "Ships the feature safely with the new index and stops unindexed queries from reaching prod.",
+              "Restore order_history_filter, add SQL plan checks to CI, and publish the RCA.",
             riskLevel: "low",
             nextNodeId: "db-terminal-resolved",
             metricDelta: { errorRate: -0.3, uptimeScore: 0.35 },
@@ -2604,10 +2604,10 @@ ON orders (customer_id);`,
           },
           {
             id: "db5-skip-rca",
-            label: "Close the ticket without adding a CI `EXPLAIN` guardrail",
+            label: "Resolve incident without CI migration policy",
             commandEquivalent: "statuspage resolve --skip-guardrail",
             impactSummary:
-              "Closes faster, but the next feature launch could trigger another 99% CPU Sequential Scan.",
+              "Mark INC-DB-504 resolved immediately without updating CI query checks.",
             riskLevel: "medium",
             nextNodeId: "db-terminal-degraded",
             metricDelta: { errorRate: 0 },
@@ -2876,10 +2876,10 @@ ON orders (customer_id);`,
         choices: [
           {
             id: "k1-describe",
-            label: "Inspect why Kubernetes is killing the container (`kubectl describe pod`)",
+            label: "Inspect container state via kubectl describe pod",
             commandEquivalent: "echo 'moving to inspect pod termination reason'",
             impactSummary:
-              "Moves to Step 2 to check the exact exit code and termination reason.",
+              "Check pod termination status, exit codes, and kubelet events for photo-uploader.",
             riskLevel: "low",
             nextNodeId: "k8s-stage-2",
             metricDelta: { errorRate: 0 },
@@ -2891,10 +2891,10 @@ ON orders (customer_id);`,
           },
           {
             id: "k1-scale-pods",
-            label: "Scale `photo-uploader` from 3 pods to 15 pods without checking why it crashed",
+            label: "Scale photo-uploader deployment to 15 replicas",
             commandEquivalent: "kubectl scale deployment/photo-uploader --replicas=15",
             impactSummary:
-              "15 pods running the same crashing code will all crash-loop too and waste cluster RAM.",
+              "Increase replica count from 3 to 15 to distribute incoming festival upload traffic.",
             riskLevel: "high",
             nextNodeId: "k8s-terminal-degraded",
             metricDelta: { errorRate: 15, uptimeScore: -15 },
@@ -2992,10 +2992,10 @@ ON orders (customer_id);`,
         choices: [
           {
             id: "k2-check-diff",
-            label: "Inspect recent code changes (`git diff HEAD~1`) to see what spiked RAM",
+            label: "Inspect recent photo-uploader deployment diff",
             commandEquivalent: "echo 'checking recent photo-uploader code commit'",
             impactSummary:
-              "Moves to Step 3 to find out why memory suddenly jumped above 512Mi.",
+              "Review recent commits in photo-uploader for changes to upload memory handling.",
             riskLevel: "low",
             nextNodeId: "k8s-stage-3",
             metricDelta: { errorRate: 0 },
@@ -3007,10 +3007,10 @@ ON orders (customer_id);`,
           },
           {
             id: "k2-bump-ram",
-            label: "Ignore the code and bump the RAM limit to 2Gi right away",
+            label: "Increase photo-uploader memory limit to 2Gi",
             commandEquivalent: "kubectl set resources deploy/photo-uploader --limits=memory=2Gi",
             impactSummary:
-              "Only delays the crash when several 25MB uploads arrive together and wastes 4x memory cost.",
+              "Patch Kubernetes resource limits from 512Mi to 2Gi across upload containers.",
             riskLevel: "medium",
             nextNodeId: "k8s-terminal-degraded",
             metricDelta: { errorRate: -20, uptimeScore: 20 },
@@ -3107,10 +3107,10 @@ ON orders (customer_id);`,
         choices: [
           {
             id: "k3-prep-rollback",
-            label: "Root cause confirmed — prepare to roll back to streaming build v1.9.2",
+            label: "Check deployment rollout history for v1.9.2",
             commandEquivalent: "kubectl rollout history deployment/photo-uploader",
             impactSummary:
-              "Moves to Step 4 to switch back to the streaming upload build cleanly.",
+              "Inspect saved Kubernetes rollout revisions for photo-uploader before patching.",
             riskLevel: "low",
             nextNodeId: "k8s-stage-4",
             metricDelta: { errorRate: 0 },
@@ -3122,10 +3122,10 @@ ON orders (customer_id);`,
           },
           {
             id: "k3-disable-limits",
-            label: "Remove the 512Mi memory limit completely so pods never OOMKill",
+            label: "Remove container memory limits from deployment spec",
             commandEquivalent: "kubectl patch deploy/photo-uploader --type=json -p='[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/resources/limits/memory\"}]'",
             impactSummary:
-              "Lets pods eat all RAM on the node and crash neighboring healthy services!",
+              "Patch deployment manifest to allow unbounded host memory usage per pod.",
             riskLevel: "high",
             nextNodeId: "k8s-terminal-degraded",
             metricDelta: { errorRate: 10, uptimeScore: -10 },
@@ -3237,11 +3237,11 @@ memory_limit: 512Mi`,
         choices: [
           {
             id: "k4-rollback",
-            label: "Roll back `photo-uploader` to streaming build v1.9.2 (revision 18)",
+            label: "Roll back photo-uploader deployment to revision 18 (v1.9.2)",
             commandEquivalent:
               "kubectl rollout undo deployment/photo-uploader --to-revision=18",
             impactSummary:
-              "Restores streaming uploads—memory drops from 512Mi (OOM) down to ~96Mi per pod.",
+              "Revert deployment to release v1.9.2 using streaming upload pipelines.",
             riskLevel: "low",
             nextNodeId: "k8s-stage-5",
             metricDelta: {
@@ -3258,10 +3258,10 @@ memory_limit: 512Mi`,
           },
           {
             id: "k4-bump-instead",
-            label: "Cancel rollback and just double RAM to 1Gi on v1.9.3",
+            label: "Keep v1.9.3 and increase memory limit to 1Gi",
             commandEquivalent: "kubectl set resources deploy/photo-uploader --limits=memory=1Gi",
             impactSummary:
-              "Leaves the wasteful full-buffer bug in place and still OOMs under 6+ concurrent uploads.",
+              "Maintain current release and double container RAM limits to 1Gi.",
             riskLevel: "medium",
             nextNodeId: "k8s-terminal-degraded",
             metricDelta: { errorRate: -40, uptimeScore: 40 },
@@ -3351,11 +3351,11 @@ memory_limit: 512Mi`,
         choices: [
           {
             id: "k5-guardrail-rca",
-            label: "Enforce 10MB max upload guardrail, add memory test & submit RCA",
+            label: "Set 10MB ingress body limit & publish incident RCA",
             commandEquivalent:
               "ingress config set max-body-size=10m && statuspage resolve --rca",
             impactSummary:
-              "Prevents giant raw buffers from crashing pods again and records a clear RCA.",
+              "Configure edge upload size guardrails and close INC-K8S-503 with an RCA.",
             riskLevel: "low",
             nextNodeId: "k8s-terminal-resolved",
             metricDelta: { errorRate: -0.3, uptimeScore: 0.35 },
@@ -3367,10 +3367,10 @@ memory_limit: 512Mi`,
           },
           {
             id: "k5-close-no-guardrail",
-            label: "Close the incident without adding any upload size or memory guardrail",
+            label: "Resolve incident without upload size guardrail",
             commandEquivalent: "statuspage resolve --skip-guardrail",
             impactSummary:
-              "Works for now, but future code changes could reintroduce full-file RAM buffering.",
+              "Close INC-K8S-503 immediately without modifying ingress body limits.",
             riskLevel: "medium",
             nextNodeId: "k8s-terminal-degraded",
             metricDelta: { errorRate: 0 },
@@ -3606,10 +3606,10 @@ memory_limit: 512Mi`,
         choices: [
           {
             id: "w1-inspect-config",
-            label: "Inspect the retry worker configuration (`cat config/queue.yaml`)",
+            label: "Inspect worker configuration in config/queue.yaml",
             commandEquivalent: "echo 'inspecting retry worker configuration'",
             impactSummary:
-              "Moves to Step 2 to see why workers are retrying immediately with zero pause.",
+              "Read queue consumer retry, delay, and dead-letter settings from config.",
             riskLevel: "low",
             nextNodeId: "dns-stage-2",
             metricDelta: { errorRate: 0 },
@@ -3621,10 +3621,10 @@ memory_limit: 512Mi`,
           },
           {
             id: "w1-scale-workers",
-            label: "Scale `notify-worker` pods from 3 to 30 to clear the 482k queue faster",
+            label: "Scale notify-worker deployment to 30 replicas",
             commandEquivalent: "kubectl scale deployment/notify-worker --replicas=30",
             impactSummary:
-              "Multiplies retry traffic by 10x and gets AlertWave IP-banned by the SMS partner!",
+              "Increase worker pod count from 3 to 30 to process the 482k queued messages.",
             riskLevel: "high",
             nextNodeId: "dns-terminal-degraded",
             metricDelta: { errorRate: 35, uptimeScore: -35, revenueAtRiskUsd: 15000 },
@@ -3722,10 +3722,10 @@ memory_limit: 512Mi`,
         choices: [
           {
             id: "w2-move-pause",
-            label: "Config bug confirmed — move to pause the aggressive retry consumer",
+            label: "Inspect partner gateway & retry consumer group",
             commandEquivalent: "echo 'preparing to pause aggressive retry consumer'",
             impactSummary:
-              "Moves to Step 3 to stop hammering the partner gateway while keeping messages safe in the queue.",
+              "Check downstream SMS gateway status and active consumer group throughput.",
             riskLevel: "low",
             nextNodeId: "dns-stage-3",
             metricDelta: { errorRate: 0 },
@@ -3737,10 +3737,10 @@ memory_limit: 512Mi`,
           },
           {
             id: "w2-purge-all",
-            label: "Delete all 482,000 queued messages right now to clear the backlog",
+            label: "Run queue-cli purge on notifications_outbound",
             commandEquivalent: "queue-cli purge --queue=notifications_outbound --force",
             impactSummary:
-              "Permanently drops 482,000 customer OTPs, receipts, and security alerts!",
+              "Clear all 482,000 pending messages from the outbound notification queue.",
             riskLevel: "high",
             nextNodeId: "dns-terminal-degraded",
             metricDelta: { errorRate: 20, uptimeScore: -20, revenueAtRiskUsd: 22000 },
@@ -3833,10 +3833,10 @@ memory_limit: 512Mi`,
         choices: [
           {
             id: "w3-pause-consumer",
-            label: "Pause the aggressive retry consumer (`retry-fast`) while keeping fresh OTPs flowing",
+            label: "Pause retry-fast consumer group",
             commandEquivalent: "queue-cli consumer pause --group=retry-fast",
             impactSummary:
-              "Cuts outbound traffic by 94%, lets the SMS partner recover, and keeps queued messages safe.",
+              "Suspend retry-fast queue consumption while keeping primary OTP dispatch active.",
             riskLevel: "low",
             nextNodeId: "dns-stage-4",
             metricDelta: {
@@ -3854,10 +3854,10 @@ memory_limit: 512Mi`,
           },
           {
             id: "w3-keep-running",
-            label: "Leave `retry-fast` running so old messages don't wait",
+            label: "Keep retry-fast consumer group active",
             commandEquivalent: "echo 'leaving retry-fast active at 18.4k req/s'",
             impactSummary:
-              "Keeps triggering 429 blocks, so neither old alerts nor fresh OTPs get delivered.",
+              "Maintain continuous retry-fast processing to keep attempting queued deliveries.",
             riskLevel: "high",
             nextNodeId: "dns-terminal-degraded",
             metricDelta: { errorRate: 18, uptimeScore: -18 },
@@ -3972,11 +3972,11 @@ dlq_enabled: false`,
         choices: [
           {
             id: "w4-enable-backoff-dlq",
-            label: "Enable exponential backoff with jitter, turn on DLQ & drain backlog",
+            label: "Configure exponential backoff, jitter & DLQ, then resume",
             commandEquivalent:
               "queue-cli config set --backoff=exp --jitter=true --max-retries=5 --dlq=on && queue-cli consumer resume --rate=800",
             impactSummary:
-              "Smoothly drains all 420k messages within 2 minutes without overwhelming the SMS partner.",
+              "Apply backoff and DLQ settings to queue config and resume throttled delivery.",
             riskLevel: "low",
             nextNodeId: "dns-stage-5",
             metricDelta: {
@@ -3994,10 +3994,10 @@ dlq_enabled: false`,
           },
           {
             id: "w4-resume-unthrottled",
-            label: "Resume the consumer with the old `0ms` retry config",
+            label: "Resume consumer group with existing config",
             commandEquivalent: "queue-cli consumer resume --unthrottled",
             impactSummary:
-              "Immediately triggers the 18,400 req/sec storm and 429 blocks all over again!",
+              "Unpause retry-fast immediately at full throughput using current settings.",
             riskLevel: "high",
             nextNodeId: "dns-terminal-degraded",
             metricDelta: { errorRate: 35, uptimeScore: -35, revenueAtRiskUsd: 9000 },
@@ -4086,11 +4086,11 @@ dlq_enabled: false`,
         choices: [
           {
             id: "w5-circuit-rca",
-            label: "Enable partner circuit breaker, ban `backoff: none` in CI & submit RCA",
+            label: "Enable partner 429 circuit breaker & publish RCA",
             commandEquivalent:
               "queue-cli policy set --circuit-breaker=429:50% && statuspage resolve --rca",
             impactSummary:
-              "Prevents future zero-delay retry storms automatically and wraps up with a clean RCA.",
+              "Configure automatic gateway circuit breaking and close INC-DNS-522 with an RCA.",
             riskLevel: "low",
             nextNodeId: "dns-terminal-resolved",
             metricDelta: { errorRate: -0.4, uptimeScore: 0.45 },
@@ -4102,10 +4102,10 @@ dlq_enabled: false`,
           },
           {
             id: "w5-skip-rca",
-            label: "Close the ticket without adding a circuit breaker or CI check",
+            label: "Resolve incident without circuit breaker policy",
             commandEquivalent: "statuspage resolve --skip-guardrail",
             impactSummary:
-              "Closes faster, but another service could still ship `backoff: none` next month.",
+              "Close INC-DNS-522 immediately without adding automated partner throttling rules.",
             riskLevel: "medium",
             nextNodeId: "dns-terminal-degraded",
             metricDelta: { errorRate: 0 },
