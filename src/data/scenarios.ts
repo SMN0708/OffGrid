@@ -64,6 +64,31 @@ export interface ConceptItem {
   analogy: string;
 }
 
+export type SandboxType =
+  | "pool"
+  | "idempotency"
+  | "jwks-ttl"
+  | "oom-buffer"
+  | "backoff-jitter";
+
+export interface ConfigPatchDef {
+  validatorId: "pay-redis-json" | "db-index-sql" | "dns-queue-yaml";
+  title: string;
+  filename: string;
+  language: "json" | "sql" | "yaml";
+  instructions: string;
+  initialContent: string;
+  optimalChoiceId: string;
+  riskyChoiceId?: string;
+}
+
+export interface ExplainBackPrompt {
+  question: string;
+  placeholder: string;
+  expectedConcepts: string[];
+  idealExplanation: string;
+}
+
 export interface ScenarioNode {
   id: string;
   stageIndex: number;
@@ -73,6 +98,9 @@ export interface ScenarioNode {
   briefing: Record<LanguageCode, string>;
   guidedHint: string;
   concepts?: ConceptItem[];
+  sandboxType?: SandboxType;
+  configPatch?: ConfigPatchDef;
+  explainBack?: ExplainBackPrompt;
   logs: LogEntry[];
   metrics: MetricSnapshot;
   availableCommands: TerminalCommandDef[];
@@ -209,6 +237,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-1-triage": {
         id: "stage-1-triage",
         stageIndex: 1,
+        sandboxType: "pool",
         title: "Triage & Blast Radius",
         subtitle:
           "9:14 PM · Festival sale traffic is 4x higher than normal. 38% of UPI payments are failing.",
@@ -395,6 +424,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-2-redis-pool": {
         id: "stage-2-redis-pool",
         stageIndex: 2,
+        sandboxType: "pool",
         title: "Cache Pool Bottleneck",
         subtitle:
           "9:15 PM · Redis is at 99% CPU and checkout logs show `redis.PoolTimeout (500/500)`.",
@@ -637,6 +667,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-3-code-diff": {
         id: "stage-3-code-diff",
         stageIndex: 3,
+        sandboxType: "idempotency",
         title: "Code Regression Diff",
         subtitle:
           "9:16 PM · Release v2.18.4 shipped 12 minutes ago—right before checkout slowed down.",
@@ -848,6 +879,30 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-4-mitigation": {
         id: "stage-4-mitigation",
         stageIndex: 4,
+        sandboxType: "idempotency",
+        explainBack: {
+          question: "In 1 sentence, why did v2.18.4 make all 500 Redis pool lanes time out?",
+          placeholder: "e.g. Because KEYS scanned all keys on Redis's single thread, blocking every waiting payment...",
+          expectedConcepts: ["keys", "scan", "redis", "block", "single", "pool", "wait", "exists", "slow"],
+          idealExplanation: "Release v2.18.4 replaced fast O(1) EXISTS with a slow wildcard KEYS scan that blocked Redis's single thread and exhausted the 500-connection pool.",
+        },
+        configPatch: {
+          validatorId: "pay-redis-json",
+          title: "Patch Checkout Config & Test Under Load",
+          filename: "checkout-config.json",
+          language: "json",
+          instructions:
+            'Switch "redis_lookup_mode" from "KEYS" to "EXISTS" (or roll back to "v2.18.3"), keep idempotency enabled, and add retry jitter (>= 100ms).',
+          initialContent: `{
+  "checkout_version": "v2.18.4",
+  "redis_lookup_mode": "KEYS",
+  "pool_max": 500,
+  "retry_jitter_ms": 0,
+  "idempotency_enabled": true
+}`,
+          optimalChoiceId: "c4-rollback",
+          riskyChoiceId: "c4-restart-again",
+        },
         title: "Immediate Mitigation",
         subtitle:
           "9:17 PM · Root cause is confirmed in v2.18.4. Time to restore checkout safely.",
@@ -1351,6 +1406,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-2": {
         id: "auth-stage-2",
         stageIndex: 2,
+        sandboxType: "jwks-ttl",
         title: "Compare Signing Key vs. Public List",
         subtitle:
           "2:03 PM · Check which keys Vault is using and which keys the public JWKS file is actually serving.",
@@ -1477,6 +1533,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-3": {
         id: "auth-stage-3",
         stageIndex: 3,
+        sandboxType: "jwks-ttl",
         title: "Inspect Cache Headers",
         subtitle:
           "2:04 PM · Origin has both keys, yet users only get `v1`. Check the CDN response headers.",
@@ -1590,6 +1647,13 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-4": {
         id: "auth-stage-4",
         stageIndex: 4,
+        sandboxType: "jwks-ttl",
+        explainBack: {
+          question: "In 1 sentence, why did valid v2 login passes fail with 401 at the Mumbai gateway?",
+          placeholder: "e.g. Because the CDN cached the old v1-only JWKS list for 24 hours...",
+          expectedConcepts: ["cdn", "cache", "stale", "24", "86400", "ttl", "jwks", "v1", "old", "key"],
+          idealExplanation: "The CDN edge cached the old v1-only jwks.json for 24 hours (max-age=86400), so Mumbai gateways didn't know the new v2 public key and rejected valid tokens with 401.",
+        },
         title: "Purge CDN & Lower TTL",
         subtitle:
           "2:05 PM · All 12 global edge regions are caching stale `jwks.json`. Time to apply the fix.",
@@ -1928,6 +1992,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-1": {
         id: "db-stage-1",
         stageIndex: 1,
+        sandboxType: "pool",
         title: "Triage DB CPU & Active Queries",
         subtitle:
           "6:40 PM · An 'Order History Filter' feature launched 10 minutes ago. Checkout carts are frozen and DB CPU hit 99%.",
@@ -2294,6 +2359,25 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-4": {
         id: "db-stage-4",
         stageIndex: 4,
+        sandboxType: "pool",
+        explainBack: {
+          question: "In 1 sentence, why must we use CONCURRENTLY when adding an index to the live orders table?",
+          placeholder: "e.g. Because a regular CREATE INDEX locks writes on the orders table and blocks live checkouts...",
+          expectedConcepts: ["lock", "write", "block", "checkout", "concurrently", "table", "downtime", "live", "insert"],
+          idealExplanation: "Standard CREATE INDEX acquires a write lock on the orders table for minutes, blocking live customer checkouts, whereas CREATE INDEX CONCURRENTLY builds the index without blocking writes.",
+        },
+        configPatch: {
+          validatorId: "db-index-sql",
+          title: "Write Safe Migration SQL & Test Under Load",
+          filename: "add_orders_index.sql",
+          language: "sql",
+          instructions:
+            "Update the SQL below to use CONCURRENTLY (so live checkouts aren't locked) and index both customer_id and status on orders.",
+          initialContent: `CREATE INDEX idx_orders_cust_status
+ON orders (customer_id);`,
+          optimalChoiceId: "db4-concurrent-index",
+          riskyChoiceId: "db4-blocking-index",
+        },
         title: "Create Composite Index Safely",
         subtitle:
           "6:46 PM · Checkouts are healthy again! Now add the missing index so the filter can run fast without locking writes.",
@@ -2805,6 +2889,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "k8s-stage-2": {
         id: "k8s-stage-2",
         stageIndex: 2,
+        sandboxType: "oom-buffer",
         title: "Check Container Exit Reason",
         subtitle:
           "8:12 PM · Pods keep dying right after a user uploads a photo. Find out what killed them.",
@@ -2920,6 +3005,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "k8s-stage-3": {
         id: "k8s-stage-3",
         stageIndex: 3,
+        sandboxType: "oom-buffer",
         title: "Inspect Commit Loading Full File Buffers",
         subtitle:
           "8:14 PM · `photo-uploader v1.9.3` shipped 25 minutes ago. Check what changed in the upload handler.",
@@ -3034,6 +3120,13 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "k8s-stage-4": {
         id: "k8s-stage-4",
         stageIndex: 4,
+        sandboxType: "oom-buffer",
+        explainBack: {
+          question: "In 1 sentence, why did v1.9.3 trigger OOMKilled (Exit Code 137) during festival photo uploads?",
+          placeholder: "e.g. Because it loaded entire 25MB images into RAM buffers instead of streaming them, exceeding the 512Mi limit...",
+          expectedConcepts: ["ram", "memory", "buffer", "stream", "512", "25mb", "oom", "limit", "chunk"],
+          idealExplanation: "Version 1.9.3 loaded entire uncompressed 25MB photos into RAM buffers instead of streaming them in chunks, exceeding the pod's 512Mi memory limit and triggering OOMKilled (Exit Code 137).",
+        },
         title: "Roll Back to Streaming Upload Build",
         subtitle:
           "8:16 PM · Revision 18 (`v1.9.2`) streams uploads in tiny chunks using under 100Mi RAM.",
@@ -3376,6 +3469,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "dns-stage-1": {
         id: "dns-stage-1",
         stageIndex: 1,
+        sandboxType: "backoff-jitter",
         title: "Triage Queue Depth & Worker CPU",
         subtitle:
           "11:05 AM · Our external SMS/notification partner slowed down, and now 482,000 OTPs and alerts are backed up.",
@@ -3511,6 +3605,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "dns-stage-2": {
         id: "dns-stage-2",
         stageIndex: 2,
+        sandboxType: "backoff-jitter",
         title: "Inspect Retry Worker Config",
         subtitle:
           "11:07 AM · Why are workers retrying 50 times with zero pause between attempts?",
@@ -3743,6 +3838,29 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "dns-stage-4": {
         id: "dns-stage-4",
         stageIndex: 4,
+        sandboxType: "backoff-jitter",
+        explainBack: {
+          question: "In 1 sentence, why did our workers trigger HTTP 429 rate-limit blocks from the SMS partner?",
+          placeholder: "e.g. Because retry_delay_ms was 0 with no backoff or jitter, so workers fired 18,400 retries/sec at once...",
+          expectedConcepts: ["retry", "0ms", "zero", "backoff", "jitter", "storm", "flood", "429", "delay", "thundering"],
+          idealExplanation: "With retry_delay_ms set to 0 and no exponential backoff or jitter, workers hammered the slow SMS gateway with 18,400 immediate retries per second, triggering 429 rate-limit blocks.",
+        },
+        configPatch: {
+          validatorId: "dns-queue-yaml",
+          title: "Patch config/queue.yaml & Test Under Load",
+          filename: "config/queue.yaml",
+          language: "yaml",
+          instructions:
+            "Set retry_backoff_ms >= 500, backoff_strategy: exponential, jitter: true, max_retries <= 10, and dlq_enabled: true.",
+          initialContent: `queue: notifications_outbound
+retry_backoff_ms: 0
+backoff_strategy: none
+jitter: false
+max_retries: 50
+dlq_enabled: false`,
+          optimalChoiceId: "w4-enable-backoff-dlq",
+          riskyChoiceId: "w4-resume-unthrottled",
+        },
         title: "Enable Backoff with Jitter & Drain DLQ",
         subtitle:
           "11:11 AM · Fresh OTPs are flowing again! Now fix `queue.yaml` and safely drain the paused backlog.",

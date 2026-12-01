@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowRight,
+  CheckCircle2,
   Loader2,
   Play,
   Square,
@@ -31,6 +32,8 @@ import {
   type ReplayPayload,
 } from "@/lib/replay";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
+import ConceptSandbox from "@/components/ConceptSandbox";
+import ConfigPatchEditor from "@/components/ConfigPatchEditor";
 
 function hashSeed(input: string): number {
   let h = 2166136261;
@@ -95,6 +98,12 @@ export default function SimWorkspace() {
   const [plainOn, setPlainOn] = useState(initialMode === "guided");
   const [conceptsOpen, setConceptsOpen] = useState(initialMode === "guided");
   const [labStarted, setLabStarted] = useState(initialMode !== "guided");
+  const [explainAnswer, setExplainAnswer] = useState("");
+  const [explainChecking, setExplainChecking] = useState(false);
+  const [explainResult, setExplainResult] = useState<{
+    passed: boolean;
+    feedback: string;
+  } | null>(null);
 
   const terminalEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -104,6 +113,9 @@ export default function SimWorkspace() {
   const isTerminal = Boolean(currentNode.terminalNode);
   const totalSteps = scenario.totalSteps ?? 5;
   const stepConcepts = currentNode.concepts ?? scenario.concepts;
+  const needsExplainBack = Boolean(
+    !isTerminal && currentNode.explainBack && !explainResult?.passed
+  );
 
   const shuffledChoices = useMemo(
     () =>
@@ -154,7 +166,7 @@ export default function SimWorkspace() {
   // Number keys trigger runbook actions when not typing
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTerminal || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTerminal || needsExplainBack || currentNode.configPatch || e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const idx = Number(e.key) - 1;
@@ -166,7 +178,7 @@ export default function SimWorkspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isTerminal, shuffledChoices]);
+  }, [isTerminal, needsExplainBack, currentNode.configPatch, shuffledChoices]);
 
   // Stop audio on unmount
   useEffect(() => {
@@ -190,12 +202,14 @@ export default function SimWorkspace() {
     });
   };
 
-  // Auto-announce new stage briefing if unmuted & reset hint visibility on step change
+  // Auto-announce new stage briefing if unmuted & reset hint/explain-back state on step change
   const prevNodeRef = useRef<string>(currentNode.id);
   useEffect(() => {
     if (prevNodeRef.current !== currentNode.id) {
       prevNodeRef.current = currentNode.id;
       setShowHint(false);
+      setExplainAnswer("");
+      setExplainResult(null);
       if (session.mode === "guided" && !isTerminal && currentNode.concepts?.length) {
         setConceptsOpen(true);
       }
@@ -239,12 +253,48 @@ export default function SimWorkspace() {
     setSession(next);
   };
 
+  const handleCheckMentalModel = async () => {
+    if (!currentNode.explainBack || explainChecking) return;
+    setExplainChecking(true);
+    setLabStarted(true);
+    try {
+      const res = await fetch("/api/check-model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenarioCode: scenario.code,
+          question: currentNode.explainBack.question,
+          answer: explainAnswer,
+          expectedConcepts: currentNode.explainBack.expectedConcepts,
+          idealExplanation: currentNode.explainBack.idealExplanation,
+        }),
+      });
+      const data = (await res.json()) as { passed?: boolean; feedback?: string };
+      setExplainResult({
+        passed: Boolean(data.passed),
+        feedback: data.feedback || "Try explaining the root cause in one clear sentence.",
+      });
+    } catch {
+      setExplainResult({
+        passed: explainAnswer.trim().split(/\s+/).length >= 4,
+        feedback:
+          explainAnswer.trim().split(/\s+/).length >= 4
+            ? "Good reasoning—you're unlocked to apply the fix."
+            : "Write a short sentence explaining what caused this failure.",
+      });
+    } finally {
+      setExplainChecking(false);
+    }
+  };
+
   const handleReset = () => {
     voiceController.stop();
     setVoiceState("idle");
     setElapsedSec(0);
     setEvalError(null);
     setShowHint(false);
+    setExplainAnswer("");
+    setExplainResult(null);
     if (session.mode === "guided") {
       setLabStarted(false);
       setConceptsOpen(true);
@@ -704,6 +754,9 @@ export default function SimWorkspace() {
                       <div className="text-xs leading-5 text-[#24112B]/75">{c.analogy}</div>
                     </div>
                   ))}
+                  {currentNode.sandboxType && (
+                    <ConceptSandbox key={currentNode.id} type={currentNode.sandboxType} />
+                  )}
                   {!labStarted && (
                     <button
                       type="button"
@@ -817,30 +870,112 @@ export default function SimWorkspace() {
             )}
           </div>
 
-          {!isTerminal ? (
-            <div className={`${card} p-5 space-y-2`}>
-              <h3 className="text-sm font-extrabold">Pick a fix</h3>
-              {shuffledChoices.map((choice, i) => (
-                <button
-                  key={choice.id}
-                  type="button"
-                  onClick={() => handleDecision(choice.id)}
-                  className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] transition flex items-start gap-3"
+          {!isTerminal && currentNode.explainBack && (
+            <div className={`${card} p-5 space-y-2.5`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold uppercase tracking-wide text-[#24112B]/60">
+                  Check Your Mental Model
+                </span>
+                {explainResult?.passed && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[#1F6E58]/12 px-2.5 py-0.5 text-[11px] font-bold text-[#1F6E58]">
+                    <CheckCircle2 className="h-3 w-3" /> Verified
+                  </span>
+                )}
+              </div>
+              <p className="text-sm font-bold leading-5">
+                Why does this happen?{" "}
+                <span className="font-normal text-[#24112B]/80">
+                  {currentNode.explainBack.question}
+                </span>
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={explainAnswer}
+                  disabled={Boolean(explainResult?.passed)}
+                  onChange={(e) => setExplainAnswer(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleCheckMentalModel();
+                    }
+                  }}
+                  placeholder={currentNode.explainBack.placeholder}
+                  className="flex-1 rounded-full border border-[#24112B]/15 bg-[#F6F5F9] px-3.5 py-2 text-xs placeholder:text-[#24112B]/40 focus:border-[#24112B] focus:outline-none disabled:opacity-60"
+                />
+                {!explainResult?.passed && (
+                  <button
+                    type="button"
+                    disabled={explainChecking || !explainAnswer.trim()}
+                    onClick={handleCheckMentalModel}
+                    className="shrink-0 rounded-full bg-[#24112B] px-4 py-2 text-xs font-bold text-white hover:bg-[#3a1c45] disabled:opacity-40 transition"
+                  >
+                    {explainChecking ? "Checking..." : "Check"}
+                  </button>
+                )}
+              </div>
+              {explainResult && (
+                <p
+                  className={`rounded-2xl px-3 py-2 text-xs leading-5 font-medium ${
+                    explainResult.passed
+                      ? "bg-[#1F6E58]/10 text-[#1F6E58]"
+                      : "bg-[#FF5A36]/10 text-[#C2381B]"
+                  }`}
                 >
-                  <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-[#24112B] text-[11px] font-bold text-white flex items-center justify-center">
-                    {i + 1}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-bold leading-5">{choice.label}</span>
-                    <span className="block text-xs leading-5 text-[#24112B]/65 mt-0.5">
-                      {choice.impactSummary}
-                    </span>
-                    <span className="block font-mono text-[11px] text-[#24112B]/40 truncate mt-1">
-                      $ {choice.commandEquivalent}
-                    </span>
-                  </span>
-                </button>
-              ))}
+                  {explainResult.feedback}
+                </p>
+              )}
+            </div>
+          )}
+
+          {!isTerminal ? (
+            <div
+              className={`${card} p-5 space-y-2 transition ${
+                needsExplainBack ? "opacity-60" : ""
+              }`}
+            >
+              {needsExplainBack && (
+                <p className="rounded-xl bg-[#F3EEFF] px-3 py-1.5 text-[11px] font-semibold text-[#24112B]/75">
+                  Complete the 1-sentence check above to unlock this fix.
+                </p>
+              )}
+              {currentNode.configPatch ? (
+                <ConfigPatchEditor
+                  key={currentNode.id}
+                  patch={currentNode.configPatch}
+                  disabled={needsExplainBack}
+                  onApplyOptimal={handleDecision}
+                  onApplyRisky={handleDecision}
+                />
+              ) : (
+                <>
+                  <h3 className="text-sm font-extrabold">Pick a fix</h3>
+                  {shuffledChoices.map((choice, i) => (
+                    <button
+                      key={choice.id}
+                      type="button"
+                      disabled={needsExplainBack}
+                      onClick={() => handleDecision(choice.id)}
+                      className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] disabled:cursor-not-allowed transition flex items-start gap-3"
+                    >
+                      <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-[#24112B] text-[11px] font-bold text-white flex items-center justify-center">
+                        {i + 1}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-bold leading-5">
+                          {choice.label}
+                        </span>
+                        <span className="block text-xs leading-5 text-[#24112B]/65 mt-0.5">
+                          {choice.impactSummary}
+                        </span>
+                        <span className="block font-mono text-[11px] text-[#24112B]/40 truncate mt-1">
+                          $ {choice.commandEquivalent}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                </>
+              )}
             </div>
           ) : (
             <div className={`${card} p-5 space-y-3`}>

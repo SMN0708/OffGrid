@@ -106,6 +106,12 @@ const ROOT_CAUSES: Record<string, string> = {
     "Release v2.18.4 replaced an O(1) Redis EXISTS lookup with an O(N) KEYS scan and removed retry jitter. Under flash-sale load, KEYS blocked Redis's single thread, exhausting the 500-connection pool and causing 503 checkout timeouts.",
   "INC-AUTH-502":
     "After rotating JWT signing keys to v2, the CDN edge continued serving a 24-hour cached /.well-known/jwks.json containing only v1. Edge gateways rejected valid v2 tokens with 401 errors until the CDN cache was purged and TTL lowered.",
+  "INC-DB-504":
+    "The new Order History Filter triggered unindexed queries on a 4.8M-row orders table, causing full Sequential Scans that spiked DB CPU to 99% and froze checkouts until the feature flag was rolled back and a composite index was added with CONCURRENTLY.",
+  "INC-K8S-503":
+    "Release v1.9.3 replaced streaming uploads with Buffer.from(await req.arrayBuffer()), loading entire uncompressed 25MB festival images into RAM and triggering Exit Code 137 (OOMKilled) CrashLoopBackOff until rolled back to streaming v1.9.2.",
+  "INC-DNS-522":
+    "When the external SMS gateway slowed down, retry_delay_ms: 0 and backoff: none in queue.yaml caused workers to fire 18,400 immediate retries/sec, triggering 429 throttling until the retry consumer was paused and exponential backoff with jitter + DLQ was enabled.",
 };
 
 export function buildLabReport(replay: ReplayPayload, replayUrl: string): string {
