@@ -2,10 +2,31 @@ import type { LogEntry, ScenarioDefinition, ScenarioNode } from "@/data/scenario
 
 export type TopologyNodeKey = "users" | "edge" | "pods" | "cache" | "db";
 export type NodeHealthStatus = "healthy" | "degraded" | "critical";
-export type PredictionChoice =
-  | "latency_drops"
-  | "no_change"
-  | "cascading_spike";
+export type PredictionChoice = string;
+
+export interface PredictionHypothesis {
+  id: string;
+  label: string;
+  subtext: string;
+  curveEffect: "drop" | "steady" | "spike";
+}
+
+export interface PredictionChoiceSet {
+  prompt: string;
+  mode: "diagnostic" | "mutation";
+  choices: PredictionHypothesis[];
+  expectedChoiceId: string;
+}
+
+export interface ScenarioPredictionContext {
+  scenarioId: string;
+  errorRate: number;
+  p95Latency: number;
+  bottleneckNode: TopologyNodeKey;
+  isConfigPatch?: boolean;
+  isValidConfigPatch?: boolean;
+  isInvalidConfigPatch?: boolean;
+}
 
 export interface TelemetryPoint {
   step: number;
@@ -38,6 +59,7 @@ export interface ActionEvaluationResult {
   nextState: PredictionEngineState;
   actionKind: "diagnostic" | "remediation" | "destructive" | "neutral";
   actualOutcome: PredictionChoice;
+  actualOutcomeLabel: string;
   predictionMatched: boolean;
   pointsAwarded: number;
   summary: string;
@@ -86,7 +108,6 @@ export function validateCliCommand(
 
   const lower = trimmed.toLowerCase();
 
-  // Check scenario-specific availableCommands / aliases / choice equivalents first
   if (
     extraValidCommands.some((cmd) => {
       const base = cmd.trim().toLowerCase();
@@ -96,7 +117,6 @@ export function validateCliCommand(
     return { valid: true };
   }
 
-  // Check recognized Linux, Kubernetes, Redis, Postgres, HTTP, and lab command families
   if (VALID_COMMAND_PREFIXES.some((re) => re.test(lower))) {
     return { valid: true };
   }
@@ -115,6 +135,29 @@ function clamp(val: number, min: number, max: number): number {
 function nowTs(): string {
   const d = new Date();
   return `${d.toTimeString().slice(0, 8)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+}
+
+function stableHash(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function deterministicShuffle<T>(items: T[], seedStr: string): T[] {
+  const copy = [...items];
+  let s = stableHash(seedStr) || 1;
+  for (let i = copy.length - 1; i > 0; i--) {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    const rand = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    const j = Math.floor(rand * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
 }
 
 export function getScenarioBottleneck(scenarioId: string): TopologyNodeKey {
@@ -231,6 +274,9 @@ export function classifyRawInput(
     /circuit-breaker/,
     /max-body-size/,
     /statuspage\s+resolve/,
+    /config\s+set/,
+    /flags\s+set/,
+    /kubectl\s+(scale|set|patch)/,
   ];
   if (remediationPatterns.some((re) => re.test(text))) {
     return "remediation";
@@ -272,6 +318,268 @@ export function classifyRawInput(
 }
 
 /**
+ * Generates 3 plausible, spoiler-free technical hypotheses tailored to the
+ * queued command and scenario architecture—never labeling choices as 'safe' or 'read-only'.
+ */
+export function getPredictionChoices(
+  rawCommand: string,
+  scenarioContext: ScenarioPredictionContext
+): PredictionChoiceSet {
+  const actionKind = classifyRawInput(rawCommand, {
+    isValidConfigPatch: scenarioContext.isValidConfigPatch,
+    isInvalidConfigPatch: scenarioContext.isInvalidConfigPatch,
+  });
+
+  const isMutation =
+    Boolean(scenarioContext.isConfigPatch) ||
+    actionKind === "remediation" ||
+    actionKind === "destructive";
+
+  // 1. State-mutating commands / config patches
+  if (isMutation) {
+    const rawMutationChoices: PredictionHypothesis[] = [
+      {
+        id: "mut_drain_drop",
+        label: "Immediate queue drain & latency drop",
+        subtext: "Saturated path clears and p95 latency trends back to baseline",
+        curveEffect: "drop",
+      },
+      {
+        id: "mut_cold_spike",
+        label: "Brief spike from cold-start / failover",
+        subtext: "Reconnect burst, table lock, or cache invalidation elevates errors",
+        curveEffect: "spike",
+      },
+      {
+        id: "mut_shift_flat",
+        label: "Load shifts with no latency relief",
+        subtext: "Traffic relocates across nodes while the bottleneck stays saturated",
+        curveEffect: "steady",
+      },
+    ];
+
+    const lower = rawCommand.trim().toLowerCase();
+    const isIneffectiveShift =
+      /kubectl\s+scale\s+deployment\/(cart-checkout-api|photo-uploader)/.test(lower) ||
+      /rollout\s+restart\s+deployment\/auth-origin/.test(lower) ||
+      /statuspage\s+resolve\s+--skip/.test(lower);
+
+    const expectedChoiceId = isIneffectiveShift
+      ? "mut_shift_flat"
+      : actionKind === "destructive"
+      ? "mut_cold_spike"
+      : "mut_drain_drop";
+
+    return {
+      prompt: "How will production telemetry react?",
+      mode: "mutation",
+      choices: rawMutationChoices,
+      expectedChoiceId,
+    };
+  }
+
+  // 2. Diagnostic / inspection probes
+  const isRecovered =
+    scenarioContext.errorRate < 3 && scenarioContext.p95Latency < 450;
+
+  if (isRecovered) {
+    const verifyChoices: PredictionHypothesis[] = [
+      {
+        id: "diag_recovered_ok",
+        label: "Healthy baseline restored across nodes",
+        subtext: "Latency, pool depth, and error ratio hold within target SLA",
+        curveEffect: "steady",
+      },
+      {
+        id: "diag_residual_queue",
+        label: "Residual retry backlog still draining",
+        subtext: "Secondary upstream queues remain elevated despite primary recovery",
+        curveEffect: "steady",
+      },
+      {
+        id: "diag_secondary_lag",
+        label: "Downstream replication or cache lag",
+        subtext: "Secondary nodes trail behind the recovered primary path",
+        curveEffect: "steady",
+      },
+    ];
+    return {
+      prompt: "What will this probe reveal?",
+      mode: "diagnostic",
+      choices: deterministicShuffle(
+        verifyChoices,
+        `${scenarioContext.scenarioId}:verify:${rawCommand}`
+      ),
+      expectedChoiceId: "diag_recovered_ok",
+    };
+  }
+
+  let diagChoices: PredictionHypothesis[];
+  let expectedChoiceId: string;
+
+  switch (scenarioContext.scenarioId) {
+    case "pay-409":
+      diagChoices = [
+        {
+          id: "diag_compute_pods",
+          label: "Compute / Pod saturation",
+          subtext: "Checkout pods crashing or OOM-restarting under flash-sale volume",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_cache_bottleneck",
+          label: "Cache / Upstream bottleneck (pods healthy)",
+          subtext: "App pods running while Redis pool slots or slowlog commands stall",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_db_locks",
+          label: "Primary DB locks or pool exhaustion",
+          subtext: "PostgreSQL query locks or max connections blocking ledger writes",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_cache_bottleneck";
+      break;
+
+    case "auth-502":
+      diagChoices = [
+        {
+          id: "diag_origin_missing",
+          label: "Origin signing mismatch in Vault",
+          subtext: "Auth origin failing to publish the newly rotated signing key",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_edge_cache_stale",
+          label: "Edge CDN serving stale public key list",
+          subtext: "Origin publishes both keys while edge caches pin an outdated copy",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_gateway_cpu",
+          label: "Gateway pod CPU or socket exhaustion",
+          subtext: "Mumbai edge gateways dropping tokens due to compute saturation",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_edge_cache_stale";
+      break;
+
+    case "db-504":
+      diagChoices = [
+        {
+          id: "diag_db_seqscan",
+          label: "Unindexed table scan saturating DB CPU",
+          subtext: "Full sequential scans on orders starving checkout write queries",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_compute_pods",
+          label: "Checkout API pod crash loop",
+          subtext: "Application containers restarting or leaking memory under cart load",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_cache_bottleneck",
+          label: "Cache pool exhaustion upstream",
+          subtext: "Redis connection timeouts queuing requests before reaching Postgres",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_db_seqscan";
+      break;
+
+    case "k8s-503":
+      diagChoices = [
+        {
+          id: "diag_pod_oom",
+          label: "Container memory exhaustion (OOMKilled)",
+          subtext: "Upload pods exceeding container memory limits and cycling restarts",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_object_store",
+          label: "Object storage upstream throttling",
+          subtext: "S3 write rate limits causing upload handlers to time out cleanly",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_db_locks",
+          label: "Profile DB lock contention",
+          subtext: "Database row locks blocking avatar metadata updates",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_pod_oom";
+      break;
+
+    case "dns-522":
+      diagChoices = [
+        {
+          id: "diag_retry_storm",
+          label: "Worker retry storm amplifying partner 429s",
+          subtext: "Tight zero-delay retry loops flooding the slowed external gateway",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_pod_oom",
+          label: "Worker pod OOM crash loop",
+          subtext: "Notification consumers running out of RAM from large queue payloads",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_db_locks",
+          label: "Primary DB locks stalling alert inserts",
+          subtext: "Database write contention backing up outbound message jobs",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_retry_storm";
+      break;
+
+    default:
+      diagChoices = [
+        {
+          id: "diag_compute_pods",
+          label: "Compute / Pod saturation",
+          subtext: "Application replicas restarting or CPU-throttled under load",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_cache_bottleneck",
+          label: "Cache / Upstream bottleneck (pods healthy)",
+          subtext: "Upstream cache or edge layer stalling while app pods stay alive",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_db_locks",
+          label: "Primary DB locks or pool exhaustion",
+          subtext: "Database queries or connection limits blocking incoming writes",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId =
+        scenarioContext.bottleneckNode === "db"
+          ? "diag_db_locks"
+          : scenarioContext.bottleneckNode === "pods"
+          ? "diag_compute_pods"
+          : "diag_cache_bottleneck";
+      break;
+  }
+
+  return {
+    prompt: "What will this probe reveal?",
+    mode: "diagnostic",
+    choices: deterministicShuffle(
+      diagChoices,
+      `${scenarioContext.scenarioId}:${rawCommand}`
+    ),
+    expectedChoiceId,
+  };
+}
+
+/**
  * State-aware CLI command-family parser.
  * Dynamically formats realistic Linux, K8s, Redis, Postgres, and HTTP terminal output
  * based on live errorRate, p95Latency, activeConnections, and bottleneckNode.
@@ -285,7 +593,6 @@ export function formatDynamicCliOutput(
   const healthy = state.errorRate < 3 && state.p95Latency < 450;
   const bn = state.bottleneckNode;
 
-  // Kubernetes: kubectl get / describe / top / logs
   if (/^(kubectl|k)\s+top\b/.test(lower)) {
     const appCpu = healthy ? "180m" : state.nodeHealth.pods === "critical" ? "498m" : "440m";
     const appMem =
@@ -346,7 +653,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // Redis: redis-cli info / slowlog / monitor / client / ping
   if (/^redis-cli\b|^redis\s+(info|slowlog|monitor)/.test(lower)) {
     if (lower.includes("ping")) {
       return {
@@ -385,7 +691,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // Postgres: psql / pg_stat_activity / explain analyze
   if (/^(psql|pg_stat_activity|explain\s+analyze)\b/.test(lower)) {
     const dbHot = state.nodeHealth.db === "critical";
     return {
@@ -404,7 +709,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // HTTP: curl
   if (/^curl\b/.test(lower)) {
     const statusLine = healthy
       ? "HTTP/2 200 OK"
@@ -428,7 +732,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // Linux: top / htop / uptime
   if (/^(top|htop|uptime)\b/.test(lower)) {
     const load = healthy ? "0.84, 0.72, 0.65" : "18.42, 14.90, 9.15";
     const cpu = healthy ? "18.4% us" : "94.6% us";
@@ -445,7 +748,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // Linux sockets: ss / netstat
   if (/^(ss|netstat)\b/.test(lower)) {
     const tw = healthy ? 140 : Math.round(state.activeConnections * 0.65);
     return {
@@ -463,7 +765,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // Linux memory/disk/grep/cat/ps
   if (/^(free|df|ps|dmesg|grep|cat|tail)\b/.test(lower)) {
     return {
       recognized: true,
@@ -478,7 +779,6 @@ export function formatDynamicCliOutput(
     };
   }
 
-  // Unrecognized command: gentle guidance
   const cmdName = trimmed.split(/\s+/)[0];
   return {
     recognized: false,
@@ -489,15 +789,15 @@ export function formatDynamicCliOutput(
 
 function projectPredictedMetrics(
   state: PredictionEngineState,
-  prediction: PredictionChoice
+  curveEffect: "drop" | "steady" | "spike"
 ): { latency: number; errorRate: number } {
-  if (prediction === "latency_drops") {
+  if (curveEffect === "drop") {
     return {
       latency: Math.max(180, Math.round(state.p95Latency * 0.25)),
       errorRate: clamp(state.errorRate * 0.15, 0.2, 100),
     };
   }
-  if (prediction === "cascading_spike") {
+  if (curveEffect === "spike") {
     return {
       latency: Math.min(11500, Math.round(state.p95Latency * 1.65 + 900)),
       errorRate: clamp(state.errorRate + 24, 0, 100),
@@ -514,16 +814,33 @@ export function evaluateAction(
   rawInput: string,
   userPrediction: PredictionChoice,
   options?: {
+    isConfigPatch?: boolean;
     isValidConfigPatch?: boolean;
     isInvalidConfigPatch?: boolean;
     label?: string;
   }
 ): ActionEvaluationResult {
   const actionKind = classifyRawInput(rawInput, options);
-  const bottleneck = state.bottleneckNode;
-  const predicted = projectPredictedMetrics(state, userPrediction);
+  const choiceSet = getPredictionChoices(rawInput, {
+    scenarioId: state.scenarioId,
+    errorRate: state.errorRate,
+    p95Latency: state.p95Latency,
+    bottleneckNode: state.bottleneckNode,
+    isConfigPatch: options?.isConfigPatch,
+    isValidConfigPatch: options?.isValidConfigPatch,
+    isInvalidConfigPatch: options?.isInvalidConfigPatch,
+  });
 
-  let actualOutcome: PredictionChoice = "no_change";
+  const chosenObj = choiceSet.choices.find((c) => c.id === userPrediction);
+  const expectedObj = choiceSet.choices.find(
+    (c) => c.id === choiceSet.expectedChoiceId
+  );
+  const predicted = projectPredictedMetrics(
+    state,
+    chosenObj?.curveEffect ?? "steady"
+  );
+
+  const bottleneck = state.bottleneckNode;
   let nextError = state.errorRate;
   let nextLatency = state.p95Latency;
   let nextConns = state.activeConnections;
@@ -537,8 +854,6 @@ export function evaluateAction(
   let terminalFeedback = "";
 
   if (actionKind === "diagnostic" || actionKind === "neutral") {
-    actualOutcome = "no_change";
-    // Subtle realistic variance while keeping error/latency elevated during read-only probes
     const jitterMs = ((state.telemetryHistory.length % 3) - 1) * 40;
     nextLatency = Math.round(clamp(state.p95Latency + jitterMs + 25, 140, 11500));
     nextError = clamp(state.errorRate + 0.2, 0, 100);
@@ -547,18 +862,17 @@ export function evaluateAction(
       nextNodeHealth[bottleneck] = "critical";
     }
 
-    summary = `Read-only diagnostic executed: latency (${nextLatency}ms) and errors (${nextError}%) stayed steady while inspecting ${bottleneck.toUpperCase()}.`;
-    terminalFeedback = `[DIAGNOSTIC] Evidence collected (${nextDiagCount}). Highlighted layer: ${bottleneck.toUpperCase()}.`;
+    summary = `Probe confirmed: ${expectedObj?.label ?? bottleneck.toUpperCase()} (p95 ${nextLatency}ms, err ${nextError}%).`;
+    terminalFeedback = `[DIAGNOSTIC] Evidence collected (${nextDiagCount}). Confirmed finding: ${expectedObj?.label ?? bottleneck.toUpperCase()}.`;
     injectedLogs.push({
       id: `pred-diag-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       timestamp: nowTs(),
       service: `telemetry-${bottleneck}`,
       level: "INFO",
       message: `diagnostic probe '${rawInput.slice(0, 48)}' snapshot on ${bottleneck} (p95=${nextLatency}ms, err=${nextError}%)`,
-      plain: `Read-only check left live traffic unchanged while gathering telemetry on ${bottleneck}.`,
+      plain: `Probe captured live metrics on ${bottleneck}: ${expectedObj?.label ?? "bottleneck isolated"}.`,
     });
   } else if (actionKind === "remediation") {
-    actualOutcome = "latency_drops";
     nextError = clamp(Math.min(state.errorRate * 0.12, 1.2), 0.1, 100);
     nextLatency = Math.round(clamp(Math.min(state.p95Latency * 0.18, 240), 140, 12000));
     nextConns = Math.max(400, Math.round(state.activeConnections * 0.32));
@@ -571,7 +885,7 @@ export function evaluateAction(
       db: "healthy",
     };
 
-    summary = `Remediation took effect: error rate dropped to ${nextError}% and p95 latency fell to ${nextLatency}ms across all nodes.`;
+    summary = `Telemetry reacted: ${expectedObj?.label ?? "latency dropped"} — error rate fell to ${nextError}% and p95 to ${nextLatency}ms.`;
     terminalFeedback = `[STABILIZED] Error rate -> ${nextError}% | p95 Latency -> ${nextLatency}ms | All nodes healthy.`;
     injectedLogs.push({
       id: `pred-fix-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -583,7 +897,6 @@ export function evaluateAction(
       highlight: true,
     });
   } else {
-    actualOutcome = "cascading_spike";
     nextError = clamp(state.errorRate + 26.5, 15, 99.8);
     nextLatency = Math.round(clamp(state.p95Latency * 1.6 + 1100, 1200, 11800));
     nextConns = Math.min(12000, Math.round(state.activeConnections * 1.35 + 600));
@@ -596,19 +909,21 @@ export function evaluateAction(
       db: bottleneck === "db" ? "critical" : "degraded",
     };
 
-    summary = `Cascading failure triggered! '${rawInput.slice(0, 42)}' spiked errors to ${nextError}% and p95 to ${nextLatency}ms.`;
-    terminalFeedback = `[PANIC] Cascading spike! Error rate -> ${nextError}% | p95 -> ${nextLatency}ms. Stabilization required.`;
+    summary = `Telemetry reacted: ${expectedObj?.label ?? "Brief spike"} — errors climbed to ${nextError}% and p95 to ${nextLatency}ms.`;
+    terminalFeedback = `[ALERT] Telemetry spike! Error rate -> ${nextError}% | p95 -> ${nextLatency}ms. Stabilization required.`;
     injectedLogs.push({
       id: `pred-panic-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       timestamp: nowTs(),
       service: "cluster-watchdog",
       level: "CRITICAL",
-      message: `PANIC cascading_failure after '${rawInput.slice(0, 48)}': err=${nextError}% p95=${nextLatency}ms — downstream circuit breakers tripping`,
-      plain: `That action triggered a cascading spike! Errors jumped to ${nextError}% and servers need stabilization.`,
+      message: `ALERT spike after '${rawInput.slice(0, 48)}': err=${nextError}% p95=${nextLatency}ms — downstream pressure elevated`,
+      plain: `That change triggered a telemetry spike! Errors jumped to ${nextError}% and the cluster needs stabilization.`,
       highlight: true,
     });
   }
 
+  const actualOutcome = choiceSet.expectedChoiceId;
+  const actualOutcomeLabel = expectedObj?.label ?? actualOutcome;
   const predictionMatched = userPrediction === actualOutcome;
   const pointsAwarded = predictionMatched ? 15 : 0;
   const stepNum = state.telemetryHistory.length;
@@ -617,7 +932,6 @@ export function evaluateAction(
     rawInput.trim().split(/\s+/).slice(0, 2).join(" ").slice(0, 14) ||
     `T${stepNum}`;
 
-  // Continuous multi-point timeline (preserves full session evolution up to 30 ticks)
   const nextState: PredictionEngineState = {
     ...state,
     errorRate: nextError,
@@ -649,6 +963,7 @@ export function evaluateAction(
     nextState,
     actionKind,
     actualOutcome,
+    actualOutcomeLabel,
     predictionMatched,
     pointsAwarded,
     summary,

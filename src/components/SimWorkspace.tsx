@@ -39,6 +39,7 @@ import {
   createInitialPredictionState,
   evaluateAction,
   formatDynamicCliOutput,
+  getPredictionChoices,
   validateCliCommand,
   type PredictionChoice,
   type PredictionEngineState,
@@ -53,16 +54,6 @@ type PendingAction =
   | { kind: "command"; rawInput: string; label: string; usedMcq?: boolean }
   | { kind: "patch"; submission: PatchSubmission }
   | { kind: "choice"; choiceId: string; rawInput: string; label: string; usedMcq: boolean };
-
-const PREDICTION_OPTIONS: {
-  id: PredictionChoice;
-  label: string;
-  hint: string;
-}[] = [
-  { id: "latency_drops", label: "Latency Drops", hint: "Safe fix / recovery" },
-  { id: "no_change", label: "No Change (Diagnostic)", hint: "Read-only check" },
-  { id: "cascading_spike", label: "Cascading Spike", hint: "Risky / amplifies load" },
-];
 
 function hashSeed(input: string): number {
   let h = 2166136261;
@@ -208,6 +199,31 @@ export default function SimWorkspace() {
     }));
   }, [activeSubStep, scenario.id, currentNode.id, shuffledChoices]);
 
+  const activePredictionSet = useMemo(() => {
+    if (!pendingAction) return null;
+    const rawCmd =
+      pendingAction.kind === "patch"
+        ? pendingAction.submission.code
+        : pendingAction.rawInput;
+    return getPredictionChoices(rawCmd, {
+      scenarioId: scenario.id,
+      errorRate: predState.errorRate,
+      p95Latency: predState.p95Latency,
+      bottleneckNode: predState.bottleneckNode,
+      isConfigPatch: pendingAction.kind === "patch",
+      isValidConfigPatch:
+        pendingAction.kind === "patch" ? pendingAction.submission.passed : undefined,
+      isInvalidConfigPatch:
+        pendingAction.kind === "patch" ? !pendingAction.submission.passed : undefined,
+    });
+  }, [
+    pendingAction,
+    scenario.id,
+    predState.errorRate,
+    predState.p95Latency,
+    predState.bottleneckNode,
+  ]);
+
   // Auto-scroll terminal on new lines
   useEffect(() => {
     terminalEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -307,23 +323,16 @@ export default function SimWorkspace() {
         return;
       }
 
-      // Prediction Gate shortcuts: 1/2/3 select prediction, Enter locks & executes
-      if (pendingAction && !isTerminal) {
+      // Prediction Gate shortcuts: 1/2/3 select dynamic hypothesis, Enter locks & executes
+      if (pendingAction && activePredictionSet && !isTerminal) {
         if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (e.key === "1") {
-            e.preventDefault();
-            setSelectedPrediction("latency_drops");
-            return;
-          }
-          if (e.key === "2") {
-            e.preventDefault();
-            setSelectedPrediction("no_change");
-            return;
-          }
-          if (e.key === "3") {
-            e.preventDefault();
-            setSelectedPrediction("cascading_spike");
-            return;
+          if (e.key === "1" || e.key === "2" || e.key === "3") {
+            const pick = activePredictionSet.choices[Number(e.key) - 1];
+            if (pick) {
+              e.preventDefault();
+              setSelectedPrediction(pick.id);
+              return;
+            }
           }
           if (e.key === "Enter" && selectedPrediction) {
             e.preventDefault();
@@ -412,6 +421,7 @@ export default function SimWorkspace() {
     selectedPrediction,
     showShortcutsModal,
     activeBeginnerOptions,
+    activePredictionSet,
   ]);
 
   // Stop audio on unmount
@@ -593,6 +603,7 @@ export default function SimWorkspace() {
         : pendingAction.label;
 
     const evalResult = evaluateAction(predState, rawInput, selectedPrediction, {
+      isConfigPatch: pendingAction.kind === "patch",
       isValidConfigPatch:
         pendingAction.kind === "patch" ? pendingAction.submission.passed : undefined,
       isInvalidConfigPatch:
@@ -603,12 +614,16 @@ export default function SimWorkspace() {
     setPredState(evalResult.nextState);
     setLastEvalSummary(evalResult.summary);
 
+    const chosenLabel =
+      activePredictionSet?.choices.find((c) => c.id === selectedPrediction)?.label ??
+      selectedPrediction;
+
     // Record real mistake telemetry (wrong predictions & destructive/wrong-target actions)
     if (!evalResult.predictionMatched) {
       setWrongPredictionsCount((c) => c + 1);
       const isMitigation =
         pendingAction.kind === "patch" ||
-        pendingAction.kind === "choice" ||
+        activePredictionSet?.mode === "mutation" ||
         evalResult.actionKind === "remediation" ||
         evalResult.actionKind === "destructive";
       if (isMitigation) {
@@ -630,8 +645,8 @@ export default function SimWorkspace() {
     }
 
     const calibrationTag = evalResult.predictionMatched
-      ? `[CALIBRATION +15 pts] Prediction matched (${selectedPrediction.replace("_", " ")}).`
-      : `[CALIBRATION] Predicted ${selectedPrediction.replace("_", " ")}, actual: ${evalResult.actualOutcome.replace("_", " ")}.`;
+      ? `[CALIBRATION +15 pts] Hypothesis matched: "${chosenLabel}".`
+      : `[CALIBRATION] Hypothesized "${chosenLabel}" — actual: "${evalResult.actualOutcomeLabel}".`;
 
     const ts = new Date().toTimeString().slice(0, 8);
 
@@ -1372,12 +1387,12 @@ export default function SimWorkspace() {
             <div ref={terminalEndRef} />
           </div>
 
-          {/* Prediction Gate (pauses execution until user locks prediction) */}
-          {pendingAction && !isTerminal && (
+          {/* Prediction Gate (dynamic, command-aware hypothesis choices) */}
+          {pendingAction && activePredictionSet && !isTerminal && (
             <div className="shrink-0 border-t border-amber-400/30 bg-[#22222A] px-4 py-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
-                  Prediction Gate — Before Running
+                  {activePredictionSet.prompt}
                 </span>
                 <button
                   type="button"
@@ -1400,26 +1415,28 @@ export default function SimWorkspace() {
                   : pendingAction.label}
               </p>
               <div className="grid sm:grid-cols-3 gap-1.5">
-                {PREDICTION_OPTIONS.map((opt, idx) => {
+                {activePredictionSet.choices.map((opt, idx) => {
                   const active = selectedPrediction === opt.id;
                   return (
                     <button
                       key={opt.id}
                       type="button"
                       onClick={() => setSelectedPrediction(opt.id)}
-                      className={`rounded-xl px-2.5 py-2 text-left transition border ${
+                      className={`rounded-xl px-2.5 py-2 text-left transition border flex flex-col justify-between ${
                         active
                           ? "border-emerald-400 bg-emerald-500/15 text-white"
                           : "border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10"
                       }`}
                     >
-                      <span className="flex items-center justify-between gap-1 text-[11px] font-bold">
+                      <span className="flex items-start justify-between gap-1.5 text-[11px] font-bold leading-4">
                         <span>{opt.label}</span>
-                        <kbd className="rounded bg-black/40 border border-white/15 px-1 font-mono text-[10px] text-zinc-300">
+                        <kbd className="shrink-0 rounded bg-black/40 border border-white/15 px-1 font-mono text-[10px] text-zinc-300">
                           {idx + 1}
                         </kbd>
                       </span>
-                      <span className="block text-[10px] text-zinc-400 mt-0.5">{opt.hint}</span>
+                      <span className="block text-[10px] leading-3.5 text-zinc-400 mt-1">
+                        {opt.subtext}
+                      </span>
                     </button>
                   );
                 })}
