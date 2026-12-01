@@ -140,7 +140,11 @@ export async function claimGuestIncidentRunAction(
     }
 
     if (data?.id) {
-      revalidatePath(`/report/${reportId}`);
+      try {
+        revalidatePath(`/report/${reportId}`);
+      } catch {
+        // Ignored when invoked during a Server Component render
+      }
     }
 
     return {

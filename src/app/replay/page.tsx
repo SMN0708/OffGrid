@@ -1,7 +1,12 @@
 import { Suspense } from "react";
 import ReplayScorecard from "@/components/ReplayScorecard";
+import { getLeaderboardAndHistoryAction } from "@/app/actions/reports";
 
-export default function ReplayPage() {
+export const dynamic = "force-dynamic";
+
+export default async function ReplayPage() {
+  const historyRes = await getLeaderboardAndHistoryAction();
+
   return (
     <Suspense
       fallback={
@@ -10,7 +15,7 @@ export default function ReplayPage() {
         </div>
       }
     >
-      <ReplayScorecard />
+      <ReplayScorecard initialHistoryData={historyRes} />
     </Suspense>
   );
 }

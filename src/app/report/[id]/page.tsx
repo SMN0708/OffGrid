@@ -5,6 +5,8 @@ import {
   getLeaderboardAndHistoryAction,
 } from "@/app/actions/reports";
 
+export const dynamic = "force-dynamic";
+
 interface ReportPageProps {
   params: Promise<{ id: string }>;
 }
@@ -17,6 +19,11 @@ export default async function ReportPage({ params }: ReportPageProps) {
     getLeaderboardAndHistoryAction(id),
   ]);
 
+  const initialReplay =
+    reportRes.replay && historyRes.claimedHandle
+      ? { ...reportRes.replay, candidateName: historyRes.claimedHandle }
+      : reportRes.replay;
+
   return (
     <Suspense
       fallback={
@@ -27,8 +34,8 @@ export default async function ReportPage({ params }: ReportPageProps) {
     >
       <ReplayScorecard
         reportId={id}
-        initialReplay={reportRes.replay}
-        initialNotFound={!reportRes.replay}
+        initialReplay={initialReplay}
+        initialNotFound={!initialReplay}
         initialHistoryData={historyRes}
       />
     </Suspense>
