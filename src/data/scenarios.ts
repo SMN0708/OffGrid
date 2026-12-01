@@ -72,7 +72,12 @@ export type SandboxType =
   | "backoff-jitter";
 
 export interface ConfigPatchDef {
-  validatorId: "pay-redis-json" | "db-index-sql" | "dns-queue-yaml";
+  validatorId:
+    | "pay-redis-json"
+    | "auth-cdn-json"
+    | "db-index-sql"
+    | "k8s-deploy-yaml"
+    | "dns-queue-yaml";
   title: string;
   filename: string;
   language: "json" | "sql" | "yaml";
@@ -1654,6 +1659,22 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
           expectedConcepts: ["cdn", "cache", "stale", "24", "86400", "ttl", "jwks", "v1", "old", "key"],
           idealExplanation: "The CDN edge cached the old v1-only jwks.json for 24 hours (max-age=86400), so Mumbai gateways didn't know the new v2 public key and rejected valid tokens with 401.",
         },
+        configPatch: {
+          validatorId: "auth-cdn-json",
+          title: "Patch CDN Cache Policy & Apply",
+          filename: "cdn-jwks-policy.json",
+          language: "json",
+          instructions:
+            'Set "purge_edge_cache": true and lower "cache_control_max_age_sec" from 86400 to <= 120 (e.g. 60), without triggering an emergency v3 key rotation.',
+          initialContent: `{
+  "path": "/.well-known/jwks.json",
+  "purge_edge_cache": false,
+  "cache_control_max_age_sec": 86400,
+  "force_vault_rotate_v3": false
+}`,
+          optimalChoiceId: "a4-purge-cdn",
+          riskyChoiceId: "a4-rotate-v3",
+        },
         title: "Purge CDN & Lower TTL",
         subtitle:
           "2:05 PM · All 12 global edge regions are caching stale `jwks.json`. Time to apply the fix.",
@@ -3126,6 +3147,20 @@ ON orders (customer_id);`,
           placeholder: "e.g. Because it loaded entire 25MB images into RAM buffers instead of streaming them, exceeding the 512Mi limit...",
           expectedConcepts: ["ram", "memory", "buffer", "stream", "512", "25mb", "oom", "limit", "chunk"],
           idealExplanation: "Version 1.9.3 loaded entire uncompressed 25MB photos into RAM buffers instead of streaming them in chunks, exceeding the pod's 512Mi memory limit and triggering OOMKilled (Exit Code 137).",
+        },
+        configPatch: {
+          validatorId: "k8s-deploy-yaml",
+          title: "Patch Deployment Manifest & Apply",
+          filename: "photo-uploader-deploy.yaml",
+          language: "yaml",
+          instructions:
+            'Roll back "image_tag" to "v1.9.2" and set "upload_mode: streaming" while keeping "memory_limit: 512Mi".',
+          initialContent: `service: photo-uploader
+image_tag: v1.9.3
+upload_mode: full_ram_buffer
+memory_limit: 512Mi`,
+          optimalChoiceId: "k4-rollback",
+          riskyChoiceId: "k4-bump-instead",
         },
         title: "Roll Back to Streaming Upload Build",
         subtitle:

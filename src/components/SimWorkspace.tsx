@@ -32,8 +32,32 @@ import {
   type ReplayPayload,
 } from "@/lib/replay";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
+import {
+  createInitialPredictionState,
+  evaluateAction,
+  type PredictionChoice,
+  type PredictionEngineState,
+} from "@/lib/predictionEngine";
 import ConceptSandbox from "@/components/ConceptSandbox";
-import ConfigPatchEditor from "@/components/ConfigPatchEditor";
+import ConfigPatchEditor, {
+  type PatchSubmission,
+} from "@/components/ConfigPatchEditor";
+import TelemetryCurve from "@/components/TelemetryCurve";
+
+type PendingAction =
+  | { kind: "command"; rawInput: string; label: string }
+  | { kind: "patch"; submission: PatchSubmission }
+  | { kind: "choice"; choiceId: string; rawInput: string; label: string };
+
+const PREDICTION_OPTIONS: {
+  id: PredictionChoice;
+  label: string;
+  hint: string;
+}[] = [
+  { id: "latency_drops", label: "Latency Drops", hint: "Safe fix / recovery" },
+  { id: "no_change", label: "No Change (Diagnostic)", hint: "Read-only check" },
+  { id: "cascading_spike", label: "Cascading Spike", hint: "Risky / amplifies load" },
+];
 
 function hashSeed(input: string): number {
   let h = 2166136261;
@@ -98,6 +122,15 @@ export default function SimWorkspace() {
   const [plainOn, setPlainOn] = useState(initialMode === "guided");
   const [conceptsOpen, setConceptsOpen] = useState(initialMode === "guided");
   const [labStarted, setLabStarted] = useState(initialMode !== "guided");
+  const [showCommandHints, setShowCommandHints] = useState(false);
+  const [predState, setPredState] = useState<PredictionEngineState>(() => {
+    const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
+    return createInitialPredictionState(sc, sc.nodes[sc.startNodeId]);
+  });
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
+  const [selectedPrediction, setSelectedPrediction] =
+    useState<PredictionChoice | null>(null);
+  const [lastEvalSummary, setLastEvalSummary] = useState<string | null>(null);
   const [explainAnswer, setExplainAnswer] = useState("");
   const [explainChecking, setExplainChecking] = useState(false);
   const [explainResult, setExplainResult] = useState<{
@@ -166,19 +199,34 @@ export default function SimWorkspace() {
   // Number keys trigger runbook actions when not typing
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTerminal || needsExplainBack || currentNode.configPatch || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (
+        isTerminal ||
+        needsExplainBack ||
+        currentNode.configPatch ||
+        pendingAction ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey
+      )
+        return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const idx = Number(e.key) - 1;
       const choice = shuffledChoices[idx];
       if (choice) {
         setLabStarted(true);
-        setSession((prev) => applyDecision(prev, choice.id));
+        setSelectedPrediction(null);
+        setPendingAction({
+          kind: "choice",
+          choiceId: choice.id,
+          rawInput: choice.commandEquivalent,
+          label: choice.label,
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isTerminal, needsExplainBack, currentNode.configPatch, shuffledChoices]);
+  }, [isTerminal, needsExplainBack, currentNode.configPatch, pendingAction, shuffledChoices]);
 
   // Stop audio on unmount
   useEffect(() => {
@@ -202,12 +250,15 @@ export default function SimWorkspace() {
     });
   };
 
-  // Auto-announce new stage briefing if unmuted & reset hint/explain-back state on step change
+  // Auto-announce new stage briefing if unmuted & reset hint/command-chip/explain-back state on step change
   const prevNodeRef = useRef<string>(currentNode.id);
   useEffect(() => {
     if (prevNodeRef.current !== currentNode.id) {
       prevNodeRef.current = currentNode.id;
       setShowHint(false);
+      setShowCommandHints(false);
+      setPendingAction(null);
+      setSelectedPrediction(null);
       setExplainAnswer("");
       setExplainResult(null);
       if (session.mode === "guided" && !isTerminal && currentNode.concepts?.length) {
@@ -229,28 +280,235 @@ export default function SimWorkspace() {
   };
 
   const handleRunCommand = (cmdText: string) => {
-    if (!cmdText.trim() || isTerminal) return;
+    const trimmed = cmdText.trim();
+    if (!trimmed || isTerminal) return;
     setLabStarted(true);
-    const { session: nextSession, triggeredChoiceId } = executeTerminalCommand(
-      session,
-      cmdText
-    );
-    if (triggeredChoiceId) {
-      const branched = applyDecision(nextSession, triggeredChoiceId);
-      setSession(branched);
-    } else {
+    const lower = trimmed.toLowerCase();
+
+    // Utility commands run immediately without triggering the Prediction Gate
+    if (lower === "clear" || lower === "help" || lower === "?" || lower === "status" || lower === "ls") {
+      const { session: nextSession } = executeTerminalCommand(session, trimmed);
       setSession(nextSession);
+      setCliInput("");
+      setHistoryIdx(-1);
+      inputRef.current?.focus();
+      return;
     }
+
+    // Pause at Prediction Gate before running any diagnostic, patch, or destructive CLI command
+    setSelectedPrediction(null);
+    setPendingAction({
+      kind: "command",
+      rawInput: trimmed,
+      label: `$ ${trimmed}`,
+    });
     setCliInput("");
     setHistoryIdx(-1);
-    inputRef.current?.focus();
   };
 
-  const handleDecision = (choiceId: string) => {
+  const handleRequestChoice = (choice: BranchChoice) => {
     if (isTerminal) return;
     setLabStarted(true);
-    const next = applyDecision(session, choiceId);
-    setSession(next);
+    setSelectedPrediction(null);
+    setPendingAction({
+      kind: "choice",
+      choiceId: choice.id,
+      rawInput: choice.commandEquivalent,
+      label: choice.label,
+    });
+  };
+
+  const handleRequestPatch = (submission: PatchSubmission) => {
+    if (isTerminal) return;
+    setLabStarted(true);
+    setSelectedPrediction(null);
+    setPendingAction({
+      kind: "patch",
+      submission,
+    });
+  };
+
+  const handleExecuteLockedPrediction = () => {
+    if (!pendingAction || !selectedPrediction || isTerminal) return;
+
+    const rawInput =
+      pendingAction.kind === "patch"
+        ? pendingAction.submission.code
+        : pendingAction.rawInput;
+    const actionLabel =
+      pendingAction.kind === "patch"
+        ? `Patch ${pendingAction.submission.filename}`
+        : pendingAction.label;
+
+    const evalResult = evaluateAction(predState, rawInput, selectedPrediction, {
+      isValidConfigPatch:
+        pendingAction.kind === "patch" ? pendingAction.submission.passed : undefined,
+      isInvalidConfigPatch:
+        pendingAction.kind === "patch" ? !pendingAction.submission.passed : undefined,
+      label: actionLabel.replace(/^\$\s*/, "").slice(0, 14),
+    });
+
+    setPredState(evalResult.nextState);
+    setLastEvalSummary(evalResult.summary);
+
+    const calibrationTag = evalResult.predictionMatched
+      ? `[CALIBRATION +15 pts] Prediction matched (${selectedPrediction.replace("_", " ")}).`
+      : `[CALIBRATION] Predicted ${selectedPrediction.replace("_", " ")}, actual: ${evalResult.actualOutcome.replace("_", " ")}.`;
+
+    const ts = new Date().toTimeString().slice(0, 8);
+
+    if (pendingAction.kind === "command") {
+      if (evalResult.actionKind === "destructive") {
+        // Destructive CLI command (e.g. delete pod --all, FLUSHALL, kill -9) triggers live spike & panic logs
+        const { session: cmdSession, triggeredChoiceId } = executeTerminalCommand(
+          session,
+          pendingAction.rawInput
+        );
+        const base = triggeredChoiceId
+          ? applyDecision(cmdSession, triggeredChoiceId)
+          : {
+              ...session,
+              commandsRun: [...session.commandsRun, pendingAction.rawInput],
+              terminalLines: [
+                ...session.terminalLines,
+                {
+                  id: `in-d-${Date.now()}`,
+                  type: "input" as const,
+                  text: `$ ${pendingAction.rawInput}`,
+                  timestamp: ts,
+                },
+              ],
+            };
+
+        setSession({
+          ...base,
+          metrics: {
+            ...base.metrics,
+            errorRate: evalResult.nextState.errorRate,
+            p99LatencyMs: Math.round(evalResult.nextState.p95Latency * 1.15),
+            activeConnections: evalResult.nextState.activeConnections,
+          },
+          logs: [...evalResult.injectedLogs, ...base.logs],
+          terminalLines: [
+            ...base.terminalLines,
+            {
+              id: `pred-p-${Date.now()}`,
+              type: "error",
+              text: `${evalResult.terminalFeedback}\n${calibrationTag}`,
+              timestamp: ts,
+            },
+          ],
+          scoreAccumulator: {
+            ...base.scoreAccumulator,
+            diagnostics:
+              base.scoreAccumulator.diagnostics + (evalResult.predictionMatched ? 3 : 0),
+          },
+        });
+      } else {
+        const { session: nextSession, triggeredChoiceId } = executeTerminalCommand(
+          session,
+          pendingAction.rawInput
+        );
+        const finalSession = triggeredChoiceId
+          ? applyDecision(nextSession, triggeredChoiceId)
+          : nextSession;
+
+        setSession({
+          ...finalSession,
+          metrics: triggeredChoiceId
+            ? finalSession.metrics
+            : {
+                ...finalSession.metrics,
+                errorRate: evalResult.nextState.errorRate,
+                p99LatencyMs: Math.round(evalResult.nextState.p95Latency * 1.12),
+                activeConnections: evalResult.nextState.activeConnections,
+              },
+          logs: [...evalResult.injectedLogs, ...finalSession.logs],
+          terminalLines: [
+            ...finalSession.terminalLines,
+            {
+              id: `pred-c-${Date.now()}`,
+              type: evalResult.predictionMatched ? "success" : "system",
+              text: `${evalResult.terminalFeedback}\n${calibrationTag}`,
+              timestamp: ts,
+            },
+          ],
+          scoreAccumulator: {
+            ...finalSession.scoreAccumulator,
+            diagnostics:
+              finalSession.scoreAccumulator.diagnostics +
+              (evalResult.predictionMatched ? 3 : 0),
+          },
+        });
+      }
+    } else if (pendingAction.kind === "patch") {
+      if (pendingAction.submission.passed) {
+        const next = applyDecision(session, pendingAction.submission.choiceId);
+        setSession({
+          ...next,
+          logs: [...evalResult.injectedLogs, ...next.logs],
+          terminalLines: [
+            ...next.terminalLines,
+            {
+              id: `pred-patch-ok-${Date.now()}`,
+              type: "success",
+              text: `[PATCH APPLIED: ${pendingAction.submission.filename}] ${evalResult.terminalFeedback}\n${calibrationTag}`,
+              timestamp: ts,
+            },
+          ],
+          scoreAccumulator: {
+            ...next.scoreAccumulator,
+            diagnostics:
+              next.scoreAccumulator.diagnostics + (evalResult.predictionMatched ? 4 : 0),
+          },
+        });
+      } else {
+        // Unsafe config patch spikes latency/errors and asks student to fix & stabilize
+        setSession({
+          ...session,
+          metrics: {
+            ...session.metrics,
+            errorRate: evalResult.nextState.errorRate,
+            p99LatencyMs: Math.round(evalResult.nextState.p95Latency * 1.15),
+            activeConnections: evalResult.nextState.activeConnections,
+          },
+          logs: [...evalResult.injectedLogs, ...session.logs],
+          terminalLines: [
+            ...session.terminalLines,
+            {
+              id: `pred-patch-bad-${Date.now()}`,
+              type: "error",
+              text: `[PATCH FAILED: ${pendingAction.submission.filename}] ${pendingAction.submission.summary}\n${evalResult.terminalFeedback}\n${calibrationTag}`,
+              timestamp: ts,
+            },
+          ],
+        });
+      }
+    } else {
+      const next = applyDecision(session, pendingAction.choiceId);
+      setSession({
+        ...next,
+        logs: [...evalResult.injectedLogs, ...next.logs],
+        terminalLines: [
+          ...next.terminalLines,
+          {
+            id: `pred-ch-${Date.now()}`,
+            type: evalResult.predictionMatched ? "success" : "system",
+            text: `${evalResult.terminalFeedback}\n${calibrationTag}`,
+            timestamp: ts,
+          },
+        ],
+        scoreAccumulator: {
+          ...next.scoreAccumulator,
+          diagnostics:
+            next.scoreAccumulator.diagnostics + (evalResult.predictionMatched ? 3 : 0),
+        },
+      });
+    }
+
+    setPendingAction(null);
+    setSelectedPrediction(null);
+    inputRef.current?.focus();
   };
 
   const handleCheckMentalModel = async () => {
@@ -293,8 +551,15 @@ export default function SimWorkspace() {
     setElapsedSec(0);
     setEvalError(null);
     setShowHint(false);
+    setShowCommandHints(false);
+    setPendingAction(null);
+    setSelectedPrediction(null);
+    setLastEvalSummary(null);
     setExplainAnswer("");
     setExplainResult(null);
+    setPredState(
+      createInitialPredictionState(scenario, scenario.nodes[scenario.startNodeId])
+    );
     if (session.mode === "guided") {
       setLabStarted(false);
       setConceptsOpen(true);
@@ -447,13 +712,13 @@ export default function SimWorkspace() {
   const kpis: { label: string; value: string; tone: keyof typeof pill }[] = [
     {
       label: "Errors",
-      value: `${m.errorRate.toFixed(1)}%`,
-      tone: m.errorRate > 15 ? "red" : m.errorRate > 3 ? "amber" : "green",
+      value: `${predState.errorRate.toFixed(1)}%`,
+      tone: predState.errorRate > 15 ? "red" : predState.errorRate > 3 ? "amber" : "green",
     },
     {
-      label: "Slowest 1%",
-      value: `${m.p99LatencyMs}ms`,
-      tone: m.p99LatencyMs > 1500 ? "red" : m.p99LatencyMs > 500 ? "amber" : "green",
+      label: "p95 Latency",
+      value: `${predState.p95Latency}ms`,
+      tone: predState.p95Latency > 1200 ? "red" : predState.p95Latency > 450 ? "amber" : "green",
     },
     {
       label: "Uptime",
@@ -657,75 +922,156 @@ export default function SimWorkspace() {
           </div>
         </section>
 
-        {/* Terminal (stays dark for readability) */}
-        <section className="min-h-[460px] lg:min-h-0 flex flex-col overflow-hidden rounded-3xl bg-[#18181B] text-zinc-300 shadow-[0_6px_24px_-12px_rgba(36,17,43,0.4)]">
-          <div className="shrink-0 h-10 flex items-center justify-between px-4 border-b border-white/10 text-xs">
-            <span className="font-mono text-zinc-400">terminal</span>
-            <span className="text-zinc-500">Tab to autocomplete | Up/Down history</span>
-          </div>
-          <div
-            onClick={() => inputRef.current?.focus()}
-            className="terminal-scroll flex-1 min-h-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-5 cursor-text"
-          >
-            {session.terminalLines.map((line) => (
-              <pre
-                key={line.id}
-                className={`whitespace-pre-wrap break-words mb-1 ${
-                  line.type === "input"
-                    ? "text-zinc-100"
-                    : line.type === "system"
-                    ? "text-zinc-500"
-                    : line.type === "error"
-                    ? "text-red-400"
-                    : line.type === "success"
-                    ? "text-emerald-300 border-l border-emerald-400/50 pl-2"
-                    : "text-zinc-400"
-                }`}
-              >
-                {line.text}
-              </pre>
-            ))}
-            <div ref={terminalEndRef} />
-          </div>
-          {!isTerminal && (
-            <div className="shrink-0 max-h-[34%] overflow-y-auto border-t border-white/10 px-2 py-2">
-              <div className="px-2 pb-1 text-[11px] font-semibold text-zinc-500">
-                Try a command
+        {/* Center column: Live Telemetry Curve + Dark CLI Terminal */}
+        <div className="min-h-[540px] lg:min-h-0 flex flex-col gap-3">
+          <TelemetryCurve state={predState} lastSummary={lastEvalSummary} />
+
+          <section className="flex-1 min-h-[340px] lg:min-h-0 flex flex-col overflow-hidden rounded-3xl bg-[#18181B] text-zinc-300 shadow-[0_6px_24px_-12px_rgba(36,17,43,0.4)]">
+            <div className="shrink-0 h-10 flex items-center justify-between gap-2 px-4 border-b border-white/10 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-zinc-400">terminal</span>
+                {!isTerminal && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCommandHints((v) => !v)}
+                    className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-200 hover:bg-white/20 transition"
+                  >
+                    {showCommandHints ? "Hide Command Hints" : "Show Command Hints"}
+                  </button>
+                )}
               </div>
-              {rowsToShow.map((c) => (
-                <button
-                  key={c.command}
-                  type="button"
-                  onClick={() => handleRunCommand(c.command)}
-                  className="w-full text-left rounded-xl px-2 py-1.5 hover:bg-white/5"
-                >
-                  <span className="block font-mono text-xs text-zinc-100">
-                    $ {c.command}
-                  </span>
-                  <span className="block text-[11px] leading-4 text-zinc-500">
-                    {c.description}
-                  </span>
-                </button>
-              ))}
+              <span className="text-zinc-500 hidden sm:inline">
+                Tab to autocomplete | Up/Down history
+              </span>
             </div>
-          )}
-          <div className="shrink-0 h-11 flex items-center gap-2 px-4 border-t border-white/10 font-mono text-xs">
-            <span className="text-emerald-400">$</span>
-            <input
-              ref={inputRef}
-              type="text"
-              onFocus={() => setLabStarted(true)}
-              disabled={isTerminal}
-              value={cliInput}
-              onChange={(e) => setCliInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              spellCheck={false}
-              autoComplete="off"
-              placeholder={isTerminal ? "incident closed" : "type a command"}
-              className="flex-1 bg-transparent text-zinc-100 caret-emerald-400 placeholder:text-zinc-600 focus:outline-none disabled:opacity-50"
-            />
-          </div>
-        </section>
+
+            <div
+              onClick={() => inputRef.current?.focus()}
+              className="terminal-scroll flex-1 min-h-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-5 cursor-text"
+            >
+              {session.terminalLines.map((line) => (
+                <pre
+                  key={line.id}
+                  className={`whitespace-pre-wrap break-words mb-1 ${
+                    line.type === "input"
+                      ? "text-zinc-100"
+                      : line.type === "system"
+                      ? "text-zinc-500"
+                      : line.type === "error"
+                      ? "text-red-400"
+                      : line.type === "success"
+                      ? "text-emerald-300 border-l border-emerald-400/50 pl-2"
+                      : "text-zinc-400"
+                  }`}
+                >
+                  {line.text}
+                </pre>
+              ))}
+              <div ref={terminalEndRef} />
+            </div>
+
+            {/* Prediction Gate (pauses execution until user locks prediction) */}
+            {pendingAction && !isTerminal && (
+              <div className="shrink-0 border-t border-amber-400/30 bg-[#22222A] px-4 py-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
+                    Prediction Gate — Before Running
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingAction(null);
+                      setSelectedPrediction(null);
+                    }}
+                    className="text-[11px] text-zinc-400 hover:text-zinc-100"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <p className="font-mono text-xs text-zinc-100 truncate">
+                  {pendingAction.kind === "patch"
+                    ? `Apply patch: ${pendingAction.submission.filename}`
+                    : pendingAction.label}
+                </p>
+                <div className="grid sm:grid-cols-3 gap-1.5">
+                  {PREDICTION_OPTIONS.map((opt) => {
+                    const active = selectedPrediction === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSelectedPrediction(opt.id)}
+                        className={`rounded-xl px-2.5 py-2 text-left transition border ${
+                          active
+                            ? "border-emerald-400 bg-emerald-500/15 text-white"
+                            : "border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10"
+                        }`}
+                      >
+                        <span className="block text-[11px] font-bold">{opt.label}</span>
+                        <span className="block text-[10px] text-zinc-400">{opt.hint}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  disabled={!selectedPrediction}
+                  onClick={handleExecuteLockedPrediction}
+                  className="w-full rounded-full bg-emerald-500 px-4 py-2 text-xs font-bold text-black hover:bg-emerald-400 disabled:opacity-40 transition"
+                >
+                  Lock Prediction &amp; Execute
+                </button>
+              </div>
+            )}
+
+            {/* Toggleable Command Chips (hidden by default so terminal stays blank & authentic) */}
+            {!isTerminal && showCommandHints && !pendingAction && (
+              <div className="shrink-0 max-h-[34%] overflow-y-auto border-t border-white/10 px-2 py-2">
+                <div className="px-2 pb-1 text-[11px] font-semibold text-zinc-500">
+                  Command hints (click to queue)
+                </div>
+                {rowsToShow.map((c) => (
+                  <button
+                    key={c.command}
+                    type="button"
+                    onClick={() => handleRunCommand(c.command)}
+                    className="w-full text-left rounded-xl px-2 py-1.5 hover:bg-white/5"
+                  >
+                    <span className="block font-mono text-xs text-zinc-100">
+                      $ {c.command}
+                    </span>
+                    <span className="block text-[11px] leading-4 text-zinc-500">
+                      {c.description}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="shrink-0 h-11 flex items-center gap-2 px-4 border-t border-white/10 font-mono text-xs">
+              <span className="text-emerald-400">$</span>
+              <input
+                ref={inputRef}
+                type="text"
+                onFocus={() => setLabStarted(true)}
+                disabled={isTerminal || Boolean(pendingAction)}
+                value={cliInput}
+                onChange={(e) => setCliInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                spellCheck={false}
+                autoComplete="off"
+                placeholder={
+                  isTerminal
+                    ? "incident closed"
+                    : pendingAction
+                    ? "lock your prediction above to run..."
+                    : "type a command (e.g. kubectl get pods, redis-cli info clients, help)"
+                }
+                className="flex-1 bg-transparent text-zinc-100 caret-emerald-400 placeholder:text-zinc-600 focus:outline-none disabled:opacity-50"
+              />
+            </div>
+          </section>
+        </div>
 
         {/* Action rail */}
         <section className="min-h-0 flex flex-col gap-4 lg:overflow-y-auto">
@@ -943,9 +1289,8 @@ export default function SimWorkspace() {
                 <ConfigPatchEditor
                   key={currentNode.id}
                   patch={currentNode.configPatch}
-                  disabled={needsExplainBack}
-                  onApplyOptimal={handleDecision}
-                  onApplyRisky={handleDecision}
+                  disabled={needsExplainBack || Boolean(pendingAction)}
+                  onRequestApply={handleRequestPatch}
                 />
               ) : (
                 <>
@@ -954,8 +1299,8 @@ export default function SimWorkspace() {
                     <button
                       key={choice.id}
                       type="button"
-                      disabled={needsExplainBack}
-                      onClick={() => handleDecision(choice.id)}
+                      disabled={needsExplainBack || Boolean(pendingAction)}
+                      onClick={() => handleRequestChoice(choice)}
                       className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] disabled:cursor-not-allowed transition flex items-start gap-3"
                     >
                       <span className="mt-0.5 h-5 w-5 shrink-0 rounded-full bg-[#24112B] text-[11px] font-bold text-white flex items-center justify-center">
