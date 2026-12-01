@@ -30,6 +30,32 @@ export interface EvaluationResult {
   source: "gemini" | "deterministic_fallback";
 }
 
+export interface IncidentTimelineEvent {
+  step: number;
+  elapsedSec: number;
+  timestamp: string;
+  command: string;
+  actionKind: "diagnostic" | "remediation" | "destructive" | "neutral";
+  hypothesis: string;
+  actualOutcome: string;
+  predictionMatched: boolean;
+  errorRateAfter: number;
+  p95LatencyAfter: number;
+  summary: string;
+}
+
+export interface PostmortemTakeaway {
+  category: "diagnostic" | "mistake" | "prevention";
+  title: string;
+  detail: string;
+  actionItem?: string;
+}
+
+export interface PostmortemCoaching {
+  takeaways: PostmortemTakeaway[];
+  source: "gemini" | "deterministic_fallback";
+}
+
 export interface ReplayPayload {
   id: string;
   createdAt: string;
@@ -48,6 +74,9 @@ export interface ReplayPayload {
   scores: DeterministicScoreSummary;
   telemetry?: RunTelemetry;
   breakdowns?: PillarBreakdowns;
+  timeline?: IncidentTimelineEvent[];
+  rootCauseAnswer?: string;
+  postmortemCoaching?: PostmortemCoaching;
   evaluation: EvaluationResult;
 }
 
@@ -224,6 +253,115 @@ export const SAMPLE_REPLAY_PAYLOAD: ReplayPayload = {
       "incident-comms",
       "systemic-guardrail",
       "blameless-rca",
+    ],
+  },
+  telemetry: {
+    elapsedSeconds: 164,
+    targetSlaSeconds: 180,
+    wrongPredictionsCount: 0,
+    diagnosticWrongPredictions: 0,
+    mitigationWrongPredictions: 0,
+    destructiveActionsCount: 0,
+    invalidCommandsCount: 0,
+    usedBeginnerMcq: false,
+    usedHintsCount: 0,
+    mentalModelAttempts: 1,
+    peakErrorRate: 38.4,
+    peakLatencyMs: 3980,
+    estimatedRevenueImpactUsd: 21840,
+    finalStatus: "RESOLVED",
+  },
+  rootCauseAnswer:
+    "Release v2.18.4 replaced O(1) Redis EXISTS checks with an O(N) KEYS scan, blocking Redis's single thread and exhausting the 500-connection checkout pool.",
+  timeline: [
+    {
+      step: 1,
+      elapsedSec: 18,
+      timestamp: "18:12:18",
+      command: "kubectl get pods",
+      actionKind: "diagnostic",
+      hypothesis: "Cache / Upstream bottleneck (pods healthy)",
+      actualOutcome: "Cache / Upstream bottleneck (pods healthy)",
+      predictionMatched: true,
+      errorRateAfter: 38.4,
+      p95LatencyAfter: 3980,
+      summary: "Confirmed app pods running with 0 restarts; isolated upstream saturation.",
+    },
+    {
+      step: 2,
+      elapsedSec: 34,
+      timestamp: "18:12:34",
+      command: "redis-cli slowlog get 5",
+      actionKind: "diagnostic",
+      hypothesis: "Cache / Upstream bottleneck (pods healthy)",
+      actualOutcome: "Cache / Upstream bottleneck (pods healthy)",
+      predictionMatched: true,
+      errorRateAfter: 38.4,
+      p95LatencyAfter: 3960,
+      summary: "Captured O(N) KEYS idemp:upi:* blocking Redis single thread (~184ms each).",
+    },
+    {
+      step: 3,
+      elapsedSec: 52,
+      timestamp: "18:12:52",
+      command: "kubectl rollout undo deployment/checkout-api --to-revision=41",
+      actionKind: "remediation",
+      hypothesis: "Immediate queue drain & latency drop",
+      actualOutcome: "Immediate queue drain & latency drop",
+      predictionMatched: true,
+      errorRateAfter: 16.4,
+      p95LatencyAfter: 1410,
+      summary: "Rollback eliminated KEYS storm; Redis CPU dropped from 99% to 38%.",
+    },
+    {
+      step: 4,
+      elapsedSec: 118,
+      timestamp: "18:13:58",
+      command: "envoyctl apply --retry-budget=15% --retry-after-jitter=2s-8s",
+      actionKind: "remediation",
+      hypothesis: "Immediate queue drain & latency drop",
+      actualOutcome: "Immediate queue drain & latency drop",
+      predictionMatched: true,
+      errorRateAfter: 2.2,
+      p95LatencyAfter: 240,
+      summary: "Adaptive jitter flattened client retry amplification without bank 429s.",
+    },
+    {
+      step: 5,
+      elapsedSec: 164,
+      timestamp: "18:14:44",
+      command: "redis-cli ACL SETUSER app -keys +exists && statuspage resolve --rca",
+      actionKind: "remediation",
+      hypothesis: "Immediate queue drain & latency drop",
+      actualOutcome: "Immediate queue drain & latency drop",
+      predictionMatched: true,
+      errorRateAfter: 0.2,
+      p95LatencyAfter: 195,
+      summary: "Locked down O(N) KEYS via Redis ACL and verified healthy SLA baseline.",
+    },
+  ],
+  postmortemCoaching: {
+    source: "deterministic_fallback",
+    takeaways: [
+      {
+        category: "diagnostic",
+        title: "Hypothesis-driven triage before state mutation",
+        detail:
+          "Verified pod liveness with `kubectl get pods` and isolated single-thread blocking via `redis-cli slowlog get 5` before executing any production rollback, achieving 100% prediction calibration.",
+      },
+      {
+        category: "mistake",
+        title: "Zero cascades — add secondary DB lock confirmation",
+        detail:
+          "No destructive actions or SLA breaches occurred (164s vs. 180s target). For complete postmortem rigor, capture a quick `pg_stat_activity` snapshot to rule out secondary ledger locks.",
+      },
+      {
+        category: "prevention",
+        title: "Enforce Redis ACL command guardrails in CI & production",
+        detail:
+          "Block dangerous O(N) commands (`-keys`, `-flushall`, `-flushdb`) at the Redis ACL tier and add a pre-merge lint rule verifying O(1) idempotency lookups with jittered retry budgets.",
+        actionItem: "Add Redis ACL `-keys` policy & CI static check to checkout-api",
+      },
     ],
   },
   evaluation: {

@@ -87,13 +87,13 @@ const VALID_COMMAND_PREFIXES: RegExp[] = [
   /^(kubectl|k)\s+(get|describe|top|logs|rollout|scale|delete|set|patch)\b/,
   /^redis-cli(\s+|$)/,
   /^redis\s+(info|slowlog|monitor|ping|client|flushall|flushdb|acl)\b/,
-  /^pg_stat_activity(\s+|$)/,
-  /^psql(\s+|$)/,
+  /^(pg_stat_activity|pg_locks)(\s+|$)/,
+  /^(psql|pgbouncer)(\s+|$)/,
   /^explain(\s+analyze)?(\s+|$)/,
-  /^curl(\s+|$)/,
+  /^(curl|dig|nslookup|openssl)(\s+|$)/,
   /^(top|htop|uptime|ss|netstat|free|df|ps|dmesg|cat|grep|tail|kill)(\s+|$)/,
   /^git\s+(diff|log|status)\b/,
-  /^(vault|cdnctl|queue-cli|flags|rds-ctl|kms-policy|statuspage|ingress|ci|ledger|envoyctl|echo)(\s+|$)/,
+  /^(vault|cdnctl|queue-cli|flags|rds-ctl|kms-policy|statuspage|ingress|ci|ledger|envoyctl|coredns|istioctl|cert-manager|echo)(\s+|$)/,
   /^(help|\?|clear|status|ls)(\s+|$)/,
 ];
 
@@ -169,14 +169,17 @@ export function getScenarioBottleneck(scenarioId: string): TopologyNodeKey {
   switch (scenarioId) {
     case "pay-409":
       return "cache";
-    case "auth-502":
-      return "edge";
+    case "db-712":
     case "db-504":
       return "db";
-    case "k8s-503":
-      return "pods";
+    case "net-305":
+    case "auth-501":
+    case "auth-502":
     case "dns-522":
       return "edge";
+    case "k8s-819":
+    case "k8s-503":
+      return "pods";
     default:
       return "pods";
   }
@@ -245,9 +248,10 @@ export function classifyRawInput(
     /rollout\s+restart/,
     /transit\/keys\/.*\/rotate/,
     /--unthrottled/,
-    /--replicas=(15|24|30|60)/,
+    /--replicas=(15|20|24|30|60)/,
     /rds-ctl\s+(reboot|failover)/,
     /limits\/memory.*remove/,
+    /mtls[=:\s]+permissive/,
     /create\s+index\s+(?!concurrently)/,
   ];
   if (destructivePatterns.some((re) => re.test(text))) {
@@ -268,13 +272,21 @@ export function classifyRawInput(
     /kms-policy\s+set/,
     /prepublish-window/,
     /acl\s+setuser.*-keys/,
-    /order_history_filter=off/,
     /pg_terminate_backend/,
-    /consumer\s+pause/,
-    /consumer\s+resume/,
-    /upi_idempotency=on/,
+    /statement_timeout/,
+    /order_history_filter=off/,
+    /consumer\s+(pause|resume)/,
     /streaming/,
     /v1\.9\.2/,
+    /pgbouncer\s+(route|set)/,
+    /cert-reload/,
+    /cert_hot_reload/,
+    /coredns\s+flush/,
+    /flush_coredns_cache/,
+    /cert-manager\s+(renew|alert|set)/,
+    /v4\.6\.9/,
+    /lru_bounded/,
+    /upi_idempotency=on/,
     /v2\.18\.3/,
     /circuit-breaker/,
     /max-body-size/,
@@ -287,15 +299,22 @@ export function classifyRawInput(
     return "remediation";
   }
 
-  // 3. Read-only diagnostics across Linux, K8s, Redis, Postgres, and HTTP
+  // 3. Read-only diagnostics across Linux, K8s, Redis, Postgres, DNS/TLS, and HTTP
   const diagnosticPatterns = [
     /redis-cli/,
     /redis\s+(info|slowlog|monitor)/,
     /kubectl\s+(get|describe|top|logs|rollout\s+history)/,
     /\bk\s+(get|describe|top|logs)/,
     /pg_stat_activity/,
+    /pg_locks/,
     /explain\s+analyze/,
     /\bpsql\b/,
+    /\bdig\b/,
+    /\bnslookup\b/,
+    /\bopenssl\b/,
+    /istioctl\s+(proxy-status|authn|describe|pc)/,
+    /coredns\s+(status|cache|stats)/,
+    /cert-manager\s+(status|get|describe)/,
     /\bgrep\b/,
     /\bcat\b/,
     /\btail\b/,
@@ -371,8 +390,8 @@ export function getPredictionChoices(
 
     const lower = rawCommand.trim().toLowerCase();
     const isIneffectiveShift =
-      /kubectl\s+scale\s+deployment\/(cart-checkout-api|photo-uploader)/.test(lower) ||
-      /rollout\s+restart\s+deployment\/auth-origin/.test(lower) ||
+      /kubectl\s+scale\s+deployment\/(checkout-api|cart-checkout-api|search-worker|photo-uploader)/.test(lower) ||
+      /rollout\s+restart\s+deployment\/(auth-origin|checkout-api|inventory-grpc)/.test(lower) ||
       /statuspage\s+resolve\s+--skip/.test(lower);
 
     const expectedChoiceId = isIneffectiveShift
@@ -467,12 +486,103 @@ export function getPredictionChoices(
       expectedChoiceId = "diag_cache_bottleneck";
       break;
 
+    case "db-712":
+      diagChoices = [
+        {
+          id: "diag_db_locks",
+          label: "Primary DB table lock queuing writes",
+          subtext: "Unindexed analytics query holding a ShareLock on orders while pods stay healthy",
+          plainLabel: "Database table lock is blocking checkouts",
+          plainSubtext: "A slow analytics report locked the orders table, forcing 1,200 checkouts to wait in line",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_compute_pods",
+          label: "Checkout API pod crash loop",
+          subtext: "Application containers restarting or exhausting CPU under checkout traffic",
+          plainLabel: "Checkout app servers are crashing",
+          plainSubtext: "The checkout web servers keep restarting or maxing out CPU under load",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_cache_bottleneck",
+          label: "Redis cache pool exhaustion",
+          subtext: "Redis connection timeouts queuing requests before they ever reach Postgres",
+          plainLabel: "Redis cache is out of lanes",
+          plainSubtext: "Requests are stuck waiting on Redis before they ever reach the database",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_db_locks";
+      break;
+
+    case "net-305":
+      diagChoices = [
+        {
+          id: "diag_mesh_mtls_dns",
+          label: "Expired mTLS cert & stale CoreDNS cache",
+          subtext: "Instant 503 handshake failures at mesh/DNS layer while app CPU & DB stay idle",
+          plainLabel: "Expired security pass & stale address book",
+          plainSubtext: "Traffic gets rejected in milliseconds at the front door before reaching inventory servers",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_compute_pods",
+          label: "Inventory gRPC pod CPU saturation",
+          subtext: "Backend inventory containers CPU-throttled or OOM-restarting under load",
+          plainLabel: "Inventory servers are overloaded",
+          plainSubtext: "The inventory app containers are maxing out CPU/RAM and dropping calls",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_db_locks",
+          label: "Inventory DB connection pool exhaustion",
+          subtext: "Database locks or full connection slots stalling gRPC stock lookups",
+          plainLabel: "Inventory database is jammed",
+          plainSubtext: "Inventory lookups are stuck waiting on locked tables in the database",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_mesh_mtls_dns";
+      break;
+
+    case "k8s-819":
+      diagChoices = [
+        {
+          id: "diag_pod_oom",
+          label: "Heap memory leak hitting 2Gi cgroup OOM",
+          subtext: "search-worker containers exceeding 2Gi RAM limit with Exit Code 137 (OOMKilled)",
+          plainLabel: "Search workers are leaking RAM and crashing",
+          plainSubtext: "Memory keeps growing until Kubernetes kills the search pods at their 2GB cap",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_search_upstream",
+          label: "Upstream search index shard throttling",
+          subtext: "Search index storage rejecting queries while worker containers stay healthy",
+          plainLabel: "Search storage index is slowing us down",
+          plainSubtext: "Worker pods are fine, but the search index cluster is throttling requests",
+          curveEffect: "steady",
+        },
+        {
+          id: "diag_db_locks",
+          label: "Primary DB lock contention on catalog",
+          subtext: "Database row locks blocking search metadata syncs",
+          plainLabel: "Main database is jammed",
+          plainSubtext: "Search workers are stuck waiting for locked rows in the main database",
+          curveEffect: "steady",
+        },
+      ];
+      expectedChoiceId = "diag_pod_oom";
+      break;
+
+    case "auth-501":
     case "auth-502":
       diagChoices = [
         {
           id: "diag_origin_missing",
           label: "Origin signing mismatch in Vault",
-          subtext: "Auth origin failing to publish the newly rotated signing key",
+          subtext: "Auth origin failing to publish the newly rotated signing key kid",
           plainLabel: "Main login server lost the new key",
           plainSubtext: "The central key vault or login server forgot to publish key v2",
           curveEffect: "steady",
@@ -480,16 +590,16 @@ export function getPredictionChoices(
         {
           id: "diag_edge_cache_stale",
           label: "Edge CDN serving stale public key list",
-          subtext: "Origin publishes both keys while edge caches pin an outdated copy",
+          subtext: "Origin publishes both keys while edge caches pin an outdated v1-only copy",
           plainLabel: "Local CDN copy of keys is outdated",
-          plainSubtext: "The main server has both keys, but Mumbai's local cache is still handing out the old list",
+          plainSubtext: "The main server has both keys, but edge caches are still handing out the old list",
           curveEffect: "steady",
         },
         {
           id: "diag_gateway_cpu",
           label: "Gateway pod CPU or socket exhaustion",
-          subtext: "Mumbai edge gateways dropping tokens due to compute saturation",
-          plainLabel: "Mumbai front-door servers are overloaded",
+          subtext: "Edge gateways dropping tokens due to compute saturation",
+          plainLabel: "Front-door servers are overloaded",
           plainSubtext: "Too many login requests are maxing out gateway CPU and dropping connections",
           curveEffect: "steady",
         },
@@ -650,50 +760,79 @@ export function formatDynamicCliOutput(
   const bn = state.bottleneckNode;
 
   if (/^(kubectl|k)\s+top\b/.test(lower)) {
-    const appCpu = healthy ? "180m" : state.nodeHealth.pods === "critical" ? "498m" : "440m";
+    const isOom = (state.scenarioId === "k8s-819" || state.scenarioId === "k8s-503") && !healthy;
+    const isMesh = state.scenarioId === "net-305" && !healthy;
+    const appCpu = healthy || isMesh ? "110m" : state.nodeHealth.pods === "critical" ? "540m" : "220m";
     const appMem =
-      state.scenarioId === "k8s-503" && !healthy ? "511Mi" : healthy ? "142Mi" : "390Mi";
+      state.scenarioId === "k8s-819" && !healthy
+        ? "2041Mi / 2Gi"
+        : state.scenarioId === "k8s-503" && !healthy
+        ? "511Mi / 512Mi"
+        : healthy
+        ? "420Mi"
+        : "390Mi";
+    const podName =
+      state.scenarioId === "k8s-819"
+        ? "search-worker"
+        : state.scenarioId === "k8s-503"
+        ? "photo-uploader"
+        : state.scenarioId === "net-305"
+        ? "inventory-grpc"
+        : state.scenarioId === "db-712" || state.scenarioId === "db-504"
+        ? "checkout-api"
+        : "app-service";
     const cacheCpu = state.nodeHealth.cache === "critical" ? "995m" : "120m";
     return {
       recognized: true,
       unlocksDiagnostic: true,
       output: [
         "NAME                            CPU(cores)   MEMORY(bytes)",
-        `app-service-7f9b8d-2x8kl        ${appCpu.padEnd(12)} ${appMem}`,
-        `app-service-7f9b8d-3c2am        ${appCpu.padEnd(12)} ${appMem}`,
-        `redis-cache-0                   ${cacheCpu.padEnd(12)} ${state.nodeHealth.cache === "critical" ? "1890Mi" : "420Mi"}`,
-        `pg-primary-01                   ${state.nodeHealth.db === "critical" ? "1980m" : "240m"}        2410Mi`,
+        `${(podName + "-7f9b8d-2x8kl").padEnd(32)}${appCpu.padEnd(13)}${appMem}`,
+        `${(podName + "-7f9b8d-3c2am").padEnd(32)}${appCpu.padEnd(13)}${isOom ? appMem : appMem}`,
+        `redis-cache-0                   ${cacheCpu.padEnd(13)}${state.nodeHealth.cache === "critical" ? "1890Mi" : "420Mi"}`,
+        `pg-orders-primary               ${state.nodeHealth.db === "critical" ? "840m" : "190m"}        2410Mi`,
       ].join("\n"),
     };
   }
 
   if (/^(kubectl|k)\s+get\b/.test(lower)) {
-    const podStatus =
-      state.scenarioId === "k8s-503" && !healthy ? "CrashLoopBackOff" : "Running";
-    const restarts = state.scenarioId === "k8s-503" && !healthy ? "14" : "0";
+    const isOom = (state.scenarioId === "k8s-819" || state.scenarioId === "k8s-503") && !healthy;
+    const podStatus = isOom ? "CrashLoopBackOff" : "Running";
+    const restarts = isOom ? "14" : "0";
     const ready = podStatus === "Running" ? "1/1" : "0/1";
+    const podName =
+      state.scenarioId === "k8s-819"
+        ? "search-worker"
+        : state.scenarioId === "k8s-503"
+        ? "photo-uploader"
+        : state.scenarioId === "net-305"
+        ? "inventory-grpc"
+        : state.scenarioId === "db-712" || state.scenarioId === "db-504"
+        ? "checkout-api"
+        : "app-worker";
     return {
       recognized: true,
       unlocksDiagnostic: true,
       output: [
         "NAME                            READY   STATUS             RESTARTS   P95_LATENCY",
-        `app-worker-7f9b-2x8kl           ${ready}     ${podStatus.padEnd(18)} ${restarts.padEnd(10)} ${state.p95Latency}ms`,
-        `app-worker-7f9b-3c2am           ${ready}     ${podStatus.padEnd(18)} ${restarts.padEnd(10)} ${state.p95Latency}ms`,
+        `${(podName + "-7f9b-2x8kl").padEnd(32)}${ready}     ${podStatus.padEnd(18)} ${restarts.padEnd(10)} ${state.p95Latency}ms`,
+        `${(podName + "-7f9b-3c2am").padEnd(32)}${ready}     ${podStatus.padEnd(18)} ${restarts.padEnd(10)} ${state.p95Latency}ms`,
         `redis-cache-0                   1/1     Running            0          ${state.nodeHealth.cache === "critical" ? "SATURATED (99%)" : "healthy"}`,
-        `pg-primary-01                   1/1     Running            0          ${state.nodeHealth.db === "critical" ? "CPU 99% (LOCKED)" : "healthy"}`,
+        `pg-orders-primary               1/1     Running            0          ${state.nodeHealth.db === "critical" ? (state.scenarioId === "db-712" ? "LOCKED (1,200 waiting)" : "CPU 99% (SEQ SCAN)") : "healthy"}`,
       ].join("\n"),
     };
   }
 
   if (/^(kubectl|k)\s+describe\b/.test(lower)) {
-    const oom = state.scenarioId === "k8s-503" && !healthy;
+    const oom = (state.scenarioId === "k8s-819" || state.scenarioId === "k8s-503") && !healthy;
+    const limit = state.scenarioId === "k8s-819" ? "2Gi" : "512Mi";
     return {
       recognized: true,
       unlocksDiagnostic: true,
       output: [
-        `Name:         app-pod-${state.scenarioId}`,
+        `Name:         ${state.scenarioId === "k8s-819" ? "search-worker-7f9b-2x8kl" : state.scenarioId === "k8s-503" ? "photo-uploader-7f9b-2x8kl" : `app-pod-${state.scenarioId}`}`,
         `Status:       ${oom ? "CrashLoopBackOff" : "Running"}`,
-        `Last State:   ${oom ? "Terminated (Reason: OOMKilled, Exit Code: 137)" : "Running (0 crashes)"}`,
+        `Last State:   ${oom ? `Terminated (Reason: OOMKilled, Exit Code: 137, Limit: ${limit})` : "Running (0 crashes)"}`,
         `Live Probe:   err_rate=${state.errorRate.toFixed(1)}% | p95=${state.p95Latency}ms | bottleneck=${bn.toUpperCase()}`,
       ].join("\n"),
     };
@@ -747,17 +886,22 @@ export function formatDynamicCliOutput(
     };
   }
 
-  if (/^(psql|pg_stat_activity|explain\s+analyze)\b/.test(lower)) {
+  if (/^(psql|pg_stat_activity|pg_locks|explain\s+analyze)\b/.test(lower)) {
     const dbHot = state.nodeHealth.db === "critical";
     return {
       recognized: true,
       unlocksDiagnostic: true,
       output: dbHot
-        ? [
-            `db_cpu=99.2% | active_conns=${Math.min(500, state.activeConnections)}/500 | p95=${state.p95Latency}ms`,
-            "pid=41022 duration=14.8s state=active query='SELECT * FROM orders WHERE customer_id=$1 AND status=$2' (Parallel Seq Scan)",
-            "pid=41081 duration=11.2s state=waiting query='INSERT INTO orders ...'",
-          ].join("\n")
+        ? state.scenarioId === "db-712"
+          ? [
+              `pg-orders-primary | blocked_writes=1,200 | lock_holder_pid=58412 | p95=${state.p95Latency}ms`,
+              "pid=58412 role=bi_analytics mode=ShareLock relation=orders duration=412s state=active query='SELECT ... FROM orders GROUP BY sku' (unindexed)",
+              "pid=61024..62223 role=checkout_svc wait_event=Lock:relation query='INSERT INTO orders ...' (1,200 queued)",
+            ].join("\n")
+          : [
+              `db_cpu=99.2% | active_conns=${Math.min(500, state.activeConnections)}/500 | p95=${state.p95Latency}ms`,
+              "pid=41022 duration=14.8s state=active query='SELECT * FROM orders ...'",
+            ].join("\n")
         : [
             `db_cpu=19.4% | active_conns=142/500 | query_p95=18ms | blocked_locks=0`,
             "STATUS: PostgreSQL primary is healthy.",
@@ -765,10 +909,48 @@ export function formatDynamicCliOutput(
     };
   }
 
+  if (/^(dig|nslookup)\b/.test(lower)) {
+    const meshDown = state.scenarioId === "net-305" && !healthy;
+    return {
+      recognized: true,
+      unlocksDiagnostic: true,
+      output: meshDown
+        ? [
+            ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 48219",
+            ";; QUESTION SECTION: inventory-grpc.mesh.local. IN A",
+            ";; AUTHORITY SECTION: mesh.local. 300 IN SOA ns.dns.mesh.local. (stale CoreDNS negative cache TTL=300s)",
+          ].join("\n")
+        : [
+            ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 19402",
+            ";; ANSWER SECTION: inventory-grpc.mesh.local. 5 IN A 10.42.8.19",
+          ].join("\n"),
+    };
+  }
+
+  if (/^(openssl|istioctl|cert-manager|coredns)\b/.test(lower)) {
+    const meshDown = state.scenarioId === "net-305" && !healthy;
+    return {
+      recognized: true,
+      unlocksDiagnostic: true,
+      output: meshDown
+        ? [
+            "subject=CN=inventory-grpc.mesh.local | issuer=CN=mesh-ca-prod",
+            "Verify return code: 10 (certificate has expired — notAfter=14m ago)",
+            "CoreDNS negative_cache_entries: 1 (inventory-grpc.mesh.local TTL=300s)",
+          ].join("\n")
+        : [
+            "subject=CN=inventory-grpc.mesh.local | mTLS=STRICT",
+            "Verify return code: 0 (ok — valid leaf cert, 89d remaining)",
+            "CoreDNS negative_cache_entries: 0",
+          ].join("\n"),
+    };
+  }
+
   if (/^curl\b/.test(lower)) {
+    const isAuth = state.scenarioId === "auth-501" || state.scenarioId === "auth-502";
     const statusLine = healthy
       ? "HTTP/2 200 OK"
-      : state.scenarioId === "auth-502"
+      : isAuth
       ? "HTTP/2 401 Unauthorized"
       : state.scenarioId === "dns-522"
       ? "HTTP/2 429 Too Many Requests"
@@ -779,27 +961,29 @@ export function formatDynamicCliOutput(
       output: [
         statusLine,
         `x-edge-pop: bom-01`,
-        `x-response-time: ${state.p95Latency}ms`,
+        `x-response-time: ${state.scenarioId === "net-305" && !healthy ? "4ms (instant TLS/DNS reject)" : `${state.p95Latency}ms`}`,
         `x-error-rate: ${state.errorRate.toFixed(1)}%`,
-        state.scenarioId === "auth-502" && !healthy
-          ? "x-cache: HIT | cache-control: public, max-age=86400 (stale JWKS)"
+        isAuth && !healthy
+          ? "x-cache: HIT | cache-control: public, max-age=86400 (stale JWKS v1-only)"
+          : state.scenarioId === "net-305" && !healthy
+          ? "x-envoy-upstream-reason: TLS handshake failure — x509: certificate has expired"
           : `x-bottleneck-hint: ${healthy ? "none" : bn}`,
       ].join("\n"),
     };
   }
 
   if (/^(top|htop|uptime)\b/.test(lower)) {
-    const load = healthy ? "0.84, 0.72, 0.65" : "18.42, 14.90, 9.15";
-    const cpu = healthy ? "18.4% us" : "94.6% us";
+    const load = healthy ? "0.84, 0.72, 0.65" : state.scenarioId === "net-305" ? "0.42, 0.38, 0.35" : "18.42, 14.90, 9.15";
+    const cpu = healthy ? "18.4% us" : state.scenarioId === "net-305" ? "9.2% us (idle)" : "94.6% us";
     return {
       recognized: true,
       unlocksDiagnostic: true,
       output: [
         `load average: ${load} | %Cpu(s): ${cpu} | p95=${state.p95Latency}ms | err=${state.errorRate.toFixed(1)}%`,
         "PID   USER      %CPU  %MEM  COMMAND",
-        `1042  app       ${healthy ? "12.0" : "88.4"}  ${state.scenarioId === "k8s-503" && !healthy ? "99.6" : "24.1"}  service-runtime`,
+        `1042  app       ${healthy || state.scenarioId === "net-305" ? "12.0" : "88.4"}  ${state.scenarioId === "k8s-819" && !healthy ? "99.8" : "24.1"}  ${state.scenarioId === "k8s-819" ? "search-worker" : "service-runtime"}`,
         `1188  redis     ${state.nodeHealth.cache === "critical" ? "99.1" : "8.2 "}  18.4  redis-server *:6379`,
-        `1310  postgres  ${state.nodeHealth.db === "critical" ? "98.8" : "9.5 "}  31.2  postgres: primary`,
+        `1310  postgres  ${state.nodeHealth.db === "critical" ? "76.4" : "9.5 "}  31.2  postgres: pg-orders-primary`,
       ].join("\n"),
     };
   }

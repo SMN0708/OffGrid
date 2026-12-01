@@ -29,12 +29,16 @@ const DOT_STYLE: Record<NodeHealthStatus, string> = {
 interface TelemetryCurveProps {
   state: PredictionEngineState;
   lastSummary: string | null;
+  lastPlainSummary?: string | null;
+  plainEnglish?: boolean;
   className?: string;
 }
 
 export default function TelemetryCurve({
   state,
   lastSummary,
+  lastPlainSummary,
+  plainEnglish = false,
   className = "",
 }: TelemetryCurveProps) {
   const history = state.telemetryHistory;
@@ -200,7 +204,7 @@ export default function TelemetryCurve({
             }`}
           >
             {latest?.matched ? "+15 Calibration pts — " : "Calibration miss — "}
-            {lastSummary}
+            {plainEnglish && lastPlainSummary ? lastPlainSummary : lastSummary}
           </p>
         ) : (
           <p className="mt-1 text-[11px] leading-4 text-[#24112B]/55">

@@ -12,6 +12,8 @@ export interface RunTelemetry {
   usedHintsCount: number;
   mentalModelAttempts: number;
   peakErrorRate: number;
+  peakLatencyMs?: number;
+  estimatedRevenueImpactUsd?: number;
   finalStatus?: "RESOLVED" | "DEGRADED" | "CATASTROPHIC";
 }
 

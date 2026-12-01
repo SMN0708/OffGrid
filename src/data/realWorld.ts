@@ -42,7 +42,7 @@ export const CASE_STUDIES: CaseStudy[] = [
       "Valid login passes signed with the new key look invalid at edge servers, triggering waves of 401 logouts.",
       "Stale edge caches have caused major login outages across SaaS platforms until caches are purged and two-phase rotation is enforced.",
     ],
-    scenarioLink: "Practised in: Login Failures After Security Key Update",
+    scenarioLink: "Practised in: JWKS Key Rotation 401 Spike",
   },
   {
     id: "broker-silos",
@@ -101,7 +101,7 @@ export const INTERVIEW_FORMATS: InterviewFormat[] = [
 export const FORMAT_NOTE =
   "Real engineering interviews increasingly test live debugging and incident judgment alongside—or instead of—algorithm puzzles.";
 
-const ROOT_CAUSES: Record<string, string> = {
+export const ROOT_CAUSES: Record<string, string> = {
   "INC-PAY-409":
     "Release v2.18.4 replaced an O(1) Redis EXISTS lookup with an O(N) KEYS scan and removed retry jitter. Under flash-sale load, KEYS blocked Redis's single thread, exhausting the 500-connection pool and causing 503 checkout timeouts.",
   "INC-AUTH-502":
@@ -112,6 +112,14 @@ const ROOT_CAUSES: Record<string, string> = {
     "Release v1.9.3 replaced streaming uploads with Buffer.from(await req.arrayBuffer()), loading entire uncompressed 25MB festival images into RAM and triggering Exit Code 137 (OOMKilled) CrashLoopBackOff until rolled back to streaming v1.9.2.",
   "INC-DNS-522":
     "When the external SMS gateway slowed down, retry_delay_ms: 0 and backoff: none in queue.yaml caused workers to fire 18,400 immediate retries/sec, triggering 429 throttling until the retry consumer was paused and exponential backoff with jitter + DLQ was enabled.",
+  "INC-DB-712":
+    "An unindexed ad-hoc analytics query (PID 58412) held a long-running ShareLock on pg-orders-primary, queuing 1,200 checkout writes while pods and Redis remained healthy. Terminating PID 58412 via pg_terminate_backend and capping statement_timeout cleared the lock cascade immediately.",
+  "INC-NET-305":
+    "An expired mTLS leaf certificate on inventory-grpc combined with stale CoreDNS negative caching (NXDOMAIN TTL 300s) rejected requests at the TLS/DNS handshake layer in milliseconds with instant 503s despite low CPU and DB load. Hot-reloading the leaf cert and flushing CoreDNS restored traffic under strict mTLS.",
+  "INC-K8S-819":
+    "Release v4.7.0 of search-worker replaced a bounded LRU cache with an unbounded in-memory Map, causing heap usage to hit the 2Gi cgroup limit (Exit Code 137 / OOMKilled). Horizontal scaling only delayed crashes by minutes; rolling back via kubectl rollout undo to v4.6.9 restored flat ~420Mi memory usage.",
+  "INC-AUTH-501":
+    "After rotating JWT signing keys to kid v2, stale Cache-Control: max-age=86400 headers left edge gateways validating tokens against an expired v1-only /.well-known/jwks.json copy, causing a 401 Unauthorized surge until the global edge JWKS cache was purged and TTL lowered.",
 };
 
 export function buildLabReport(replay: ReplayPayload, replayUrl: string): string {

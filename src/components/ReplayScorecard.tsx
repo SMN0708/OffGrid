@@ -28,8 +28,8 @@ import {
   CASE_STUDIES,
   FORMAT_NOTE,
   INTERVIEW_FORMATS,
-  buildLabReport,
 } from "@/data/realWorld";
+import IncidentPostmortem from "@/components/IncidentPostmortem";
 
 export default function ReplayScorecard() {
   const searchParams = useSearchParams();
@@ -40,13 +40,14 @@ export default function ReplayScorecard() {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [activeStepIdx, setActiveStepIdx] = useState(0);
-  const [copiedReport, setCopiedReport] = useState(false);
 
   useEffect(() => {
     if (encodedData) {
       const decoded = decodeReplayPayload(encodedData);
       if (decoded) {
-        setReplay(decoded);
+        // Enrich with full local timeline/telemetry if saved locally under this ID
+        const localMatch = loadReplayLocally(decoded.id);
+        setReplay(localMatch ?? decoded);
         setIsDemoReplay(false);
         return;
       }
@@ -74,16 +75,6 @@ export default function ReplayScorecard() {
       await navigator.clipboard.writeText(shareableUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2400);
-    } catch {
-      // clipboard unavailable
-    }
-  };
-
-  const handleCopyReport = async () => {
-    try {
-      await navigator.clipboard.writeText(buildLabReport(replay, shareableUrl));
-      setCopiedReport(true);
-      setTimeout(() => setCopiedReport(false), 2400);
     } catch {
       // clipboard unavailable
     }
@@ -172,7 +163,7 @@ export default function ReplayScorecard() {
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F5F9] text-[#24112B]">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 bg-white/85 backdrop-blur-md shadow-sm">
+      <header className="print:hidden sticky top-0 z-30 bg-white/85 backdrop-blur-md shadow-sm">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <Link
@@ -229,7 +220,7 @@ export default function ReplayScorecard() {
 
       <main className="flex-1 mx-auto max-w-7xl w-full px-4 sm:px-6 py-8 space-y-8">
         {isDemoReplay && (
-          <div className="rounded-xl border border-transparent bg-amber-100 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800">
+          <div className="print:hidden rounded-xl border border-transparent bg-amber-100 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800">
             <span>
               Viewing a sample verified replay for <strong>{replay.candidateName}</strong>.
               Complete a live outage simulation to generate your own shareable scorecard.
@@ -245,7 +236,7 @@ export default function ReplayScorecard() {
         )}
 
         {/* Scorecard Hero Summary */}
-        <section className="grid lg:grid-cols-12 gap-6">
+        <section className="print:hidden grid lg:grid-cols-12 gap-6">
           {/* Score & Grade Card */}
           <div className="lg:col-span-5 rounded-3xl bg-white shadow-[0_6px_24px_-12px_rgba(36,17,43,0.18)] p-6 flex flex-col justify-between gap-6">
             <div className="flex items-start justify-between gap-4">
@@ -421,8 +412,11 @@ export default function ReplayScorecard() {
           </div>
         </section>
 
+        {/* Dynamic Telemetry-Backed SRE Incident Postmortem */}
+        <IncidentPostmortem replay={replay} />
+
         {/* Your decisions, step by step */}
-        <section className="rounded-3xl bg-white shadow-[0_6px_24px_-12px_rgba(36,17,43,0.18)] p-6 space-y-5">
+        <section className="print:hidden rounded-3xl bg-white shadow-[0_6px_24px_-12px_rgba(36,17,43,0.18)] p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-bold text-[#24112B] flex items-center gap-2">
@@ -556,7 +550,7 @@ export default function ReplayScorecard() {
         </section>
 
         {/* Section 1: real-world case studies */}
-        <section className="space-y-4">
+        <section className="print:hidden space-y-4">
           <div>
             <h2 className="text-xl font-extrabold">Real-World Outages Like This</h2>
             <p className="text-sm text-[#24112B]/60 mt-1">
@@ -588,7 +582,7 @@ export default function ReplayScorecard() {
         </section>
 
         {/* Section 2: interview formats */}
-        <section className="space-y-4">
+        <section className="print:hidden space-y-4">
           <div>
             <h2 className="text-xl font-extrabold">
               Interviews That Test This Skill (Beyond LeetCode)
@@ -613,21 +607,12 @@ export default function ReplayScorecard() {
                   ))}
                 </ul>
                 {fmt.id === "campus-readiness" && (
-                  <button
-                    type="button"
-                    onClick={handleCopyReport}
+                  <a
+                    href="#incident-postmortem"
                     className="mt-auto inline-flex items-center justify-center gap-2 rounded-full bg-[#24112B] px-5 py-2.5 text-sm font-bold text-white hover:bg-[#3a1c45] transition"
                   >
-                    {copiedReport ? (
-                      <>
-                        <Check className="h-4 w-4" /> Report copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-4 w-4" /> Copy Verified Lab Report
-                      </>
-                    )}
-                  </button>
+                    Export SRE Postmortem ↑
+                  </a>
                 )}
               </article>
             ))}

@@ -69,7 +69,7 @@ export function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestR
     }
   }
 
-  if (patch.validatorId === "auth-cdn-json") {
+  if (patch.validatorId === "auth-jwks-json" || patch.validatorId === "auth-cdn-json") {
     try {
       const parsed = JSON.parse(rawCode) as Record<string, unknown>;
       const purge = parsed.purge_edge_cache === true;
@@ -86,7 +86,7 @@ export function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestR
       return {
         passed,
         summary: passed
-          ? "CDN policy valid! Global purge + 60s TTL syncs v1 & v2 across 12/12 POPs with 0% logouts."
+          ? "CDN policy valid! Global purge + <=120s TTL syncs v1 & v2 across 12/12 POPs with 0% logouts."
           : `Unsafe policy: ${issues[0]}.`,
         metrics: [
           { label: "Edge JWKS", value: purge ? "v1 + v2 synced" : "v1 only (stale)", ok: purge },
@@ -164,40 +164,142 @@ export function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestR
     };
   }
 
-  // dns-queue-yaml
+  if (patch.validatorId === "dns-queue-yaml") {
+    const getVal = (key: string): string => {
+      const re = new RegExp(`^\\s*${key}\\s*:\\s*([^#\\n]+)`, "mi");
+      const m = rawCode.match(re);
+      return m ? m[1].trim().replace(/['"]/g, "").toLowerCase() : "";
+    };
+
+    const backoffMs = Number(getVal("retry_backoff_ms"));
+    const strategy = getVal("backoff_strategy");
+    const jitter = getVal("jitter") === "true";
+    const dlq = getVal("dlq_enabled") === "true";
+    const maxRetries = Number(getVal("max_retries"));
+
+    const delayOk = Number.isFinite(backoffMs) && backoffMs >= 500;
+    const strategyOk = strategy === "exponential" || strategy === "exp";
+    const retriesOk = Number.isFinite(maxRetries) && maxRetries >= 1 && maxRetries <= 10;
+    const passed = delayOk && strategyOk && jitter && dlq && retriesOk;
+
+    const issues: string[] = [];
+    if (!delayOk) issues.push("Set `retry_backoff_ms` to at least 500 (e.g. 1000)");
+    if (!strategyOk) issues.push("Change `backoff_strategy` from `none` to `exponential`");
+    if (!jitter) issues.push("Set `jitter: true` so workers don't retry in lockstep");
+    if (!dlq) issues.push("Set `dlq_enabled: true` to isolate failing messages");
+    if (!retriesOk) issues.push("Cap `max_retries` between 3 and 10");
+
+    return {
+      passed,
+      summary: passed
+        ? "Queue config valid! Outbound rate drops to 820 req/s with 0% partner 429s and DLQ active."
+        : `Unsafe queue config: ${issues[0]}.`,
+      metrics: [
+        { label: "Outbound Rate", value: delayOk && strategyOk ? "820 req/s" : "18,400 req/s", ok: delayOk && strategyOk },
+        { label: "Partner 429s", value: delayOk && jitter && strategyOk ? "0.0%" : "68% BLOCKED", ok: delayOk && jitter && strategyOk },
+        { label: "DLQ Isolation", value: dlq ? "Enabled" : "Disabled", ok: dlq },
+      ],
+    };
+  }
+
+  if (patch.validatorId === "db-lock-sql") {
+    const normalized = rawCode.replace(/\s+/g, " ").trim().toLowerCase();
+    const hasTerminate = /pg_terminate_backend\s*\(\s*58412\s*\)/.test(normalized);
+    const hasTimeoutRole = /alter\s+role\s+bi_analytics\s+set\s+statement_timeout/.test(normalized);
+    const timeoutMatch = normalized.match(/statement_timeout\s*=\s*['"]?(\d+)\s*(ms|s)?['"]?/);
+    let timeoutMs = Infinity;
+    if (timeoutMatch) {
+      const n = Number(timeoutMatch[1]);
+      const unit = timeoutMatch[2] || "ms";
+      timeoutMs = unit === "s" ? n * 1000 : n;
+    }
+    const timeoutOk = hasTimeoutRole && timeoutMs > 0 && timeoutMs <= 5000;
+    const hasDangerous = /vacuum\s+full|drop\s+table|pg_sleep/.test(normalized);
+
+    const passed = hasTerminate && timeoutOk && !hasDangerous;
+    const issues: string[] = [];
+    if (!hasTerminate) issues.push("Include `SELECT pg_terminate_backend(58412);` to release the ShareLock");
+    if (!timeoutOk) issues.push("Set `statement_timeout` for `bi_analytics` between 1ms and 5000ms (e.g. '5s')");
+    if (hasDangerous) issues.push("Remove placeholder `pg_sleep` or destructive DDL statements");
+
+    return {
+      passed,
+      summary: passed
+        ? "SQL patch valid! Terminating PID 58412 immediately drains all 1,200 queued checkout writes with a 5s analytics guardrail."
+        : `Unsafe SQL patch: ${issues[0]}.`,
+      metrics: [
+        { label: "Blocking PID 58412", value: hasTerminate ? "Terminated" : "Holding ShareLock", ok: hasTerminate },
+        { label: "Queued Writes", value: hasTerminate ? "0" : "1,200 waiting", ok: hasTerminate },
+        { label: "Analytics Timeout", value: timeoutOk ? `${timeoutMs}ms` : "Unbounded (0)", ok: timeoutOk },
+        { label: "Checkout p95", value: passed ? "165ms" : "7,800ms", ok: passed },
+      ],
+    };
+  }
+
+  if (patch.validatorId === "net-mtls-yaml") {
+    const getVal = (key: string): string => {
+      const re = new RegExp(`^\\s*${key}\\s*:\\s*([^#\\n]+)`, "mi");
+      const m = rawCode.match(re);
+      return m ? m[1].trim().replace(/['"]/g, "").toLowerCase() : "";
+    };
+    const mtlsMode = getVal("mtls_mode");
+    const hotReload = getVal("cert_hot_reload") === "true";
+    const flushDns = getVal("flush_coredns_cache") === "true";
+    const negTtl = Number(getVal("coredns_negative_ttl_sec"));
+
+    const mtlsOk = mtlsMode === "strict";
+    const ttlOk = Number.isFinite(negTtl) && negTtl >= 1 && negTtl <= 15;
+    const passed = mtlsOk && hotReload && flushDns && ttlOk;
+
+    const issues: string[] = [];
+    if (!hotReload) issues.push("Set `cert_hot_reload: true` to reload the fresh mTLS leaf cert");
+    if (!mtlsOk) issues.push("Keep `mtls_mode: strict` so zero-trust encryption stays enforced");
+    if (!flushDns) issues.push("Set `flush_coredns_cache: true` to clear poisoned NXDOMAIN entries");
+    if (!ttlOk) issues.push("Lower `coredns_negative_ttl_sec` to <= 15 (e.g. 5)");
+
+    return {
+      passed,
+      summary: passed
+        ? "Mesh config valid! Strict mTLS leaf hot-reload + CoreDNS flush eliminates instant 503 handshake failures."
+        : `Unsafe mesh config: ${issues[0]}.`,
+      metrics: [
+        { label: "mTLS Handshake", value: hotReload && mtlsOk ? "Verified (STRICT)" : !mtlsOk ? "INSECURE PLAINTEXT!" : "CERT EXPIRED", ok: hotReload && mtlsOk },
+        { label: "CoreDNS Cache", value: flushDns && ttlOk ? `Flushed (${negTtl}s TTL)` : "Poisoned NXDOMAIN", ok: flushDns && ttlOk },
+        { label: "503 Error Rate", value: passed ? "0.1%" : "64.8%", ok: passed },
+      ],
+    };
+  }
+
+  // k8s-oom-yaml
   const getVal = (key: string): string => {
     const re = new RegExp(`^\\s*${key}\\s*:\\s*([^#\\n]+)`, "mi");
     const m = rawCode.match(re);
     return m ? m[1].trim().replace(/['"]/g, "").toLowerCase() : "";
   };
 
-  const backoffMs = Number(getVal("retry_backoff_ms"));
-  const strategy = getVal("backoff_strategy");
-  const jitter = getVal("jitter") === "true";
-  const dlq = getVal("dlq_enabled") === "true";
-  const maxRetries = Number(getVal("max_retries"));
+  const tag = getVal("image_tag");
+  const eviction = getVal("cache_eviction");
+  const memLimit = getVal("memory_limit");
 
-  const delayOk = Number.isFinite(backoffMs) && backoffMs >= 500;
-  const strategyOk = strategy === "exponential" || strategy === "exp";
-  const retriesOk = Number.isFinite(maxRetries) && maxRetries >= 1 && maxRetries <= 10;
-  const passed = delayOk && strategyOk && jitter && dlq && retriesOk;
+  const tagOk = tag === "v4.6.9";
+  const evictionOk = eviction === "lru_bounded" || eviction === "lru";
+  const memOk = memLimit === "2gi";
+  const passed = tagOk && evictionOk && memOk;
 
   const issues: string[] = [];
-  if (!delayOk) issues.push("Set `retry_backoff_ms` to at least 500 (e.g. 1000)");
-  if (!strategyOk) issues.push("Change `backoff_strategy` from `none` to `exponential`");
-  if (!jitter) issues.push("Set `jitter: true` so workers don't retry in lockstep");
-  if (!dlq) issues.push("Set `dlq_enabled: true` to isolate failing messages");
-  if (!retriesOk) issues.push("Cap `max_retries` between 3 and 10");
+  if (!tagOk) issues.push("Roll back `image_tag` from `v4.7.0` to `v4.6.9`");
+  if (!evictionOk) issues.push("Change `cache_eviction` from `unbounded_map` to `lru_bounded`");
+  if (!memOk) issues.push("Keep `memory_limit: 2Gi` enforced to protect node stability");
 
   return {
     passed,
     summary: passed
-      ? "Queue config valid! Outbound rate drops to 820 req/s with 0% partner 429s and DLQ active."
-      : `Unsafe queue config: ${issues[0]}.`,
+      ? "Manifest valid! Rolling back to v4.6.9 with bounded LRU eviction flattens heap at ~420Mi/2Gi with zero OOMKills."
+      : `Unsafe manifest: ${issues[0]}.`,
     metrics: [
-      { label: "Outbound Rate", value: delayOk && strategyOk ? "820 req/s" : "18,400 req/s", ok: delayOk && strategyOk },
-      { label: "Partner 429s", value: delayOk && jitter && strategyOk ? "0.0%" : "68% BLOCKED", ok: delayOk && jitter && strategyOk },
-      { label: "DLQ Isolation", value: dlq ? "Enabled" : "Disabled", ok: dlq },
+      { label: "Worker Heap", value: tagOk && evictionOk ? "420Mi / 2Gi (flat)" : "2048Mi -> OOMKilled!", ok: tagOk && evictionOk },
+      { label: "Pod Status", value: passed ? "6/6 Running" : "CrashLoopBackOff (Exit 137)", ok: passed },
+      { label: "Cgroup Guard", value: memOk ? "2Gi bounded" : "Limit altered!", ok: memOk },
     ],
   };
 }

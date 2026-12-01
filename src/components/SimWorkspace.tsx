@@ -31,6 +31,8 @@ import {
   encodeReplayPayload,
   saveReplayLocally,
   type EvaluationResult,
+  type IncidentTimelineEvent,
+  type PostmortemCoaching,
   type ReplayPayload,
 } from "@/lib/replay";
 import { computeRunScore, type RunTelemetry } from "@/lib/scoring";
@@ -44,7 +46,6 @@ import {
   type PredictionChoice,
   type PredictionEngineState,
 } from "@/lib/predictionEngine";
-import ConceptSandbox from "@/components/ConceptSandbox";
 import ConfigPatchEditor, {
   type PatchSubmission,
 } from "@/components/ConfigPatchEditor";
@@ -136,6 +137,13 @@ export default function SimWorkspace() {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
     return sc.nodes[sc.startNodeId].metrics.errorRate;
   });
+  const [peakLatencyMs, setPeakLatencyMs] = useState<number>(() => {
+    const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
+    return Math.round(sc.nodes[sc.startNodeId].metrics.p99LatencyMs * 0.82);
+  });
+  const [estimatedRevenueImpactUsd, setEstimatedRevenueImpactUsd] = useState<number>(0);
+  const [timelineEvents, setTimelineEvents] = useState<IncidentTimelineEvent[]>([]);
+  const [submittedRootCause, setSubmittedRootCause] = useState<string>("");
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
     return createInitialPredictionState(sc, sc.nodes[sc.startNodeId]);
@@ -230,24 +238,33 @@ export default function SimWorkspace() {
     terminalEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [session.terminalLines]);
 
-  // Continuously track highest error rate reached during the run
+  // Continuously track highest error rate & p95 latency reached during the run
   useEffect(() => {
     setPeakErrorRate((prev) =>
       Math.max(prev, predState.errorRate, session.metrics.errorRate)
     );
-  }, [predState.errorRate, session.metrics.errorRate]);
+    setPeakLatencyMs((prev) =>
+      Math.max(prev, predState.p95Latency, Math.round(session.metrics.p99LatencyMs * 0.85))
+    );
+  }, [predState.errorRate, predState.p95Latency, session.metrics.errorRate, session.metrics.p99LatencyMs]);
+
+  const latestRevenueRateRef = useRef(session.metrics.revenueAtRiskUsd);
+  latestRevenueRateRef.current = session.metrics.revenueAtRiskUsd;
 
   // Reset stage countdown on node change
   useEffect(() => {
     setStageRemainingSec(currentNode.timeBudgetSec);
   }, [currentNode.id, currentNode.timeBudgetSec]);
 
-  // Live incident clock + crisis metric bleed
+  // Live incident clock + revenue burn accumulation + crisis metric bleed
   useEffect(() => {
     if (isTerminal || !labStarted) return;
     const timer = setInterval(() => {
       setElapsedSec((prev) => prev + 1);
       setStageRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
+      setEstimatedRevenueImpactUsd(
+        (prev) => prev + latestRevenueRateRef.current / 60
+      );
 
       // In Live Crisis mode, revenue at risk creeps up slightly every second
       if (session.mode === "crisis") {
@@ -657,6 +674,28 @@ export default function SimWorkspace() {
 
     const ts = new Date().toTimeString().slice(0, 8);
 
+    // Record chronological timeline event for the dynamic SRE postmortem
+    const recordedCmd =
+      pendingAction.kind === "patch"
+        ? `apply-patch ${pendingAction.submission.filename}`
+        : pendingAction.rawInput.trim();
+    setTimelineEvents((prev) => [
+      ...prev,
+      {
+        step: prev.length + 1,
+        elapsedSec,
+        timestamp: ts,
+        command: recordedCmd,
+        actionKind: evalResult.actionKind,
+        hypothesis: chosenLabel,
+        actualOutcome: evalResult.actualOutcomeLabel,
+        predictionMatched: evalResult.predictionMatched,
+        errorRateAfter: evalResult.nextState.errorRate,
+        p95LatencyAfter: evalResult.nextState.p95Latency,
+        summary: evalResult.summary,
+      },
+    ]);
+
     if (pendingAction.kind === "command") {
       if (evalResult.actionKind === "destructive") {
         // Destructive CLI command (e.g. delete pod --all, FLUSHALL, kill -9) triggers live spike & panic logs
@@ -889,6 +928,9 @@ export default function SimWorkspace() {
     setExplainChecking(true);
     setLabStarted(true);
     setMentalModelAttempts((c) => c + 1);
+    if (explainAnswer.trim()) {
+      setSubmittedRootCause(explainAnswer.trim());
+    }
     try {
       const res = await fetch("/api/check-model", {
         method: "POST",
@@ -937,6 +979,12 @@ export default function SimWorkspace() {
     setUsedHintsCount(0);
     setMentalModelAttempts(0);
     setPeakErrorRate(scenario.nodes[scenario.startNodeId].metrics.errorRate);
+    setPeakLatencyMs(
+      Math.round(scenario.nodes[scenario.startNodeId].metrics.p99LatencyMs * 0.82)
+    );
+    setEstimatedRevenueImpactUsd(0);
+    setTimelineEvents([]);
+    setSubmittedRootCause("");
     setPendingAction(null);
     setSelectedPrediction(null);
     setLastEvalSummary(null);
@@ -980,6 +1028,12 @@ export default function SimWorkspace() {
       usedHintsCount,
       mentalModelAttempts,
       peakErrorRate: Math.max(peakErrorRate, predState.errorRate, session.metrics.errorRate),
+      peakLatencyMs: Math.max(
+        peakLatencyMs,
+        predState.p95Latency,
+        Math.round(session.metrics.p99LatencyMs * 0.85)
+      ),
+      estimatedRevenueImpactUsd: Math.round(estimatedRevenueImpactUsd),
       finalStatus,
     };
 
@@ -999,30 +1053,57 @@ export default function SimWorkspace() {
       tags: computed.tags,
     };
 
-    try {
-      const res = await fetch("/api/evaluate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scenarioId: session.scenarioId,
-          mode: session.mode,
-          candidateName: session.candidateName,
-          finalStatus,
-          elapsedSec: runTelemetry.elapsedSeconds,
-          commandsRun: session.commandsRun,
-          cluesDiscovered: session.cluesDiscovered.map((c) => c.label),
-          finalMetrics: session.metrics,
-          decisions: session.decisions,
-          deterministicScores,
-          runTelemetry,
-        }),
-      });
+    const rootCauseAnswer =
+      submittedRootCause.trim() || explainAnswer.trim() || undefined;
 
-      if (!res.ok) {
-        throw new Error(`Evaluation failed (${res.status})`);
+    try {
+      const [evalRes, postmortemRes] = await Promise.all([
+        fetch("/api/evaluate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scenarioId: session.scenarioId,
+            mode: session.mode,
+            candidateName: session.candidateName,
+            finalStatus,
+            elapsedSec: runTelemetry.elapsedSeconds,
+            commandsRun: session.commandsRun,
+            cluesDiscovered: session.cluesDiscovered.map((c) => c.label),
+            finalMetrics: session.metrics,
+            decisions: session.decisions,
+            deterministicScores,
+            runTelemetry,
+          }),
+        }),
+        fetch("/api/postmortem", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scenarioId: scenario.id,
+            scenarioCode: scenario.code,
+            scenarioTitle: scenario.title,
+            mode: session.mode,
+            candidateName: session.candidateName,
+            finalStatus,
+            telemetry: runTelemetry,
+            timeline: timelineEvents,
+            rootCauseAnswer,
+            commandsRun: session.commandsRun,
+            breakdowns: computed.breakdowns,
+            scores: deterministicScores,
+          }),
+        }).catch(() => null),
+      ]);
+
+      if (!evalRes.ok) {
+        throw new Error(`Evaluation failed (${evalRes.status})`);
       }
 
-      const evaluation = (await res.json()) as EvaluationResult;
+      const evaluation = (await evalRes.json()) as EvaluationResult;
+      const postmortemCoaching: PostmortemCoaching | undefined =
+        postmortemRes && postmortemRes.ok
+          ? ((await postmortemRes.json()) as PostmortemCoaching)
+          : undefined;
 
       const replayId = `og-${Date.now().toString(36)}`;
       const payload: ReplayPayload = {
@@ -1036,7 +1117,7 @@ export default function SimWorkspace() {
         candidateName: session.candidateName,
         finalStatus,
         elapsedSec: runTelemetry.elapsedSeconds,
-        commandsCount: session.commandsRun.length,
+        commandsCount: Math.max(session.commandsRun.length, timelineEvents.length),
         cluesDiscovered: session.cluesDiscovered.map((c) => c.label),
         finalMetrics: session.metrics,
         decisions: session.decisions,
@@ -1048,6 +1129,9 @@ export default function SimWorkspace() {
         },
         telemetry: runTelemetry,
         breakdowns: computed.breakdowns,
+        timeline: timelineEvents,
+        rootCauseAnswer,
+        postmortemCoaching,
         evaluation: {
           ...evaluation,
           overallScore: computed.overall,
@@ -1056,7 +1140,11 @@ export default function SimWorkspace() {
       };
 
       saveReplayLocally(payload);
-      const encoded = encodeReplayPayload(payload);
+      const urlPayload: ReplayPayload =
+        timelineEvents.length > 14
+          ? { ...payload, timeline: timelineEvents.slice(-14) }
+          : payload;
+      const encoded = encodeReplayPayload(urlPayload);
       router.push(`/replay?data=${encoded}`);
     } catch (err) {
       setEvalError(
@@ -1554,9 +1642,6 @@ export default function SimWorkspace() {
                       <div className="text-xs leading-5 text-[#24112B]/75">{c.analogy}</div>
                     </div>
                   ))}
-                  {currentNode.sandboxType && (
-                    <ConceptSandbox key={currentNode.id} type={currentNode.sandboxType} />
-                  )}
                   {!labStarted && (
                     <button
                       type="button"
