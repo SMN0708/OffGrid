@@ -2,6 +2,8 @@ export type StateDeltaType = "diagnostic" | "recovery" | "cascade";
 
 export type InferenceSource = "hf-lora" | "hf-router" | "deterministic-fallback";
 
+export type EngineSource = "fine-tuned-llm" | "fallback";
+
 export interface TrajectoryNode {
   stepNumber: number;
   command: string;
@@ -15,6 +17,8 @@ export interface TrajectoryNode {
   modelConfidence?: number;
   evaluationReason?: string;
   inferenceSource?: InferenceSource;
+  engineSource?: EngineSource;
+  modelId?: string;
   elapsedSec?: number;
 }
 
@@ -44,8 +48,10 @@ export interface TerminalExecuteResponse {
   model_confidence: number;
   evaluation_reason: string;
   state_delta_type: StateDeltaType;
+  engineSource: EngineSource;
   source: InferenceSource;
   model_id: string;
+  invalid_target?: boolean;
 }
 
 export function classifyStateDeltaType(

@@ -4,6 +4,7 @@ import {
   formatDynamicCliOutput,
   getPredictionChoices,
   getScenarioBottleneck,
+  validateCommandTargetAndFlags,
   type PredictionEngineState,
 } from "@/lib/predictionEngine";
 import {
@@ -17,7 +18,8 @@ import {
 
 export const runtime = "nodejs";
 
-const DEFAULT_HF_MODEL = "kiawebutkiawer/offgrid-terminal-sim";
+const FINE_TUNED_LORA_MODEL = "kiawebutkiawer/offgrid-terminal-sim";
+const ROUTER_BASE_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct";
 const HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions";
 
 function clamp(val: number, min: number, max: number): number {
@@ -34,11 +36,18 @@ function isPlaceholderToken(token: string | undefined): boolean {
   );
 }
 
+function looksLikeCliError(stdout: string): boolean {
+  return /(name or service not known|could not resolve host|unknown flag|unrecognized option|err unknown command|doesn't have a resource type|unknown command|command not found)/i.test(
+    stdout
+  );
+}
+
 function buildSystemPrompt(): string {
   return [
     "You are offgrid-terminal-sim, a fine-tuned SRE production incident simulator.",
-    "Evaluate multi-step causal dependencies across the prior trajectoryHistory nodes (Step 1 -> Step N-1) before predicting how Step N alters production telemetry.",
-    "Respond ONLY with valid JSON matching this exact schema:",
+    "Evaluate multi-step causal dependencies across prior trajectoryHistory nodes (Step 1 -> Step N-1) before predicting how Step N alters production telemetry.",
+    "STRICT VALIDATION RULE: If cli_command targets a non-existent host (e.g. fake-mongo-node-99), invalid resource type, unknown subcommand, or unknown flag, you MUST return a realistic CLI error in stdout (e.g. 'Name or service not known' or 'Error: unknown flag'), keep next_p95_ms and next_error_rate_pct unchanged, and set accuracy_pct to 0.",
+    "Respond ONLY with valid JSON matching this exact schema (no markdown fences):",
     "{",
     '  "stdout": "realistic concise CLI output for the command (max 8 lines)",',
     '  "next_p95_ms": number,',
@@ -129,7 +138,7 @@ async function queryHuggingFace(
   source: Exclude<InferenceSource, "deterministic-fallback">
 ): Promise<TerminalExecuteResponse | null> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6500);
+  const timeout = setTimeout(() => controller.abort(), 12000);
 
   try {
     const headers: Record<string, string> = {
@@ -145,33 +154,63 @@ async function queryHuggingFace(
       ? endpointUrl
       : `${endpointUrl.replace(/\/+$/, "")}/v1/chat/completions`;
 
-    const payload = {
+    const basePayload = {
       model: modelId,
       messages: [
         { role: "system", content: buildSystemPrompt() },
         { role: "user", content: buildUserPrompt(body) },
       ],
       temperature: 0.15,
-      max_tokens: 420,
-      response_format: { type: "json_object" },
+      max_tokens: 450,
     };
 
     let res = await fetch(targetUrl, {
       method: "POST",
       headers,
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...basePayload,
+        response_format: { type: "json_object" },
+      }),
       signal: controller.signal,
     });
 
+    // Some HF router providers reject `response_format: json_object` with 400/422 — retry cleanly without it
+    if (!res.ok && (res.status === 400 || res.status === 422)) {
+      const errPreview = await res.text().catch(() => "");
+      if (/response_format|json_object|grammar/i.test(errPreview)) {
+        console.error(
+          `[/api/terminal/execute] ${source} (${modelId}) rejected response_format (${res.status}), retrying plain JSON prompt:`,
+          errPreview.slice(0, 240)
+        );
+        res = await fetch(targetUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(basePayload),
+          signal: controller.signal,
+        });
+      } else {
+        console.error(
+          `[/api/terminal/execute] ${source} (${modelId}) HTTP ${res.status} at ${targetUrl}:`,
+          errPreview.slice(0, 320)
+        );
+        return null;
+      }
+    }
+
     // If custom HF Inference Endpoint doesn't expose /v1/chat/completions, retry root TGI / text-gen payload
     if (!res.ok && !isChatEndpoint && (res.status === 404 || res.status === 405)) {
+      const errPreview = await res.text().catch(() => "");
+      console.error(
+        `[/api/terminal/execute] ${source} (${modelId}) HTTP ${res.status} on /v1/chat/completions, retrying TGI root endpoint:`,
+        errPreview.slice(0, 240)
+      );
       res = await fetch(endpointUrl, {
         method: "POST",
         headers,
         body: JSON.stringify({
           inputs: `${buildSystemPrompt()}\n\n${buildUserPrompt(body)}`,
           parameters: {
-            max_new_tokens: 420,
+            max_new_tokens: 450,
             temperature: 0.15,
             return_full_text: false,
           },
@@ -180,7 +219,14 @@ async function queryHuggingFace(
       });
     }
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.error(
+        `[/api/terminal/execute] ${source} (${modelId}) failed with HTTP ${res.status} at ${targetUrl}:`,
+        errBody.slice(0, 320)
+      );
+      return null;
+    }
 
     const rawJson = (await res.json()) as Record<string, unknown>;
     let contentText = "";
@@ -195,14 +241,25 @@ async function queryHuggingFace(
     } else if (typeof rawJson.generated_text === "string") {
       contentText = rawJson.generated_text;
     } else if (typeof rawJson.stdout === "string") {
-      // Direct structured JSON response from custom endpoint
       contentText = JSON.stringify(rawJson);
     }
 
-    if (!contentText) return null;
+    if (!contentText) {
+      console.error(
+        `[/api/terminal/execute] ${source} (${modelId}) returned empty content payload:`,
+        JSON.stringify(rawJson).slice(0, 280)
+      );
+      return null;
+    }
 
     const parsed = extractJsonObject(contentText);
-    if (!parsed) return null;
+    if (!parsed) {
+      console.error(
+        `[/api/terminal/execute] ${source} (${modelId}) returned unparseable JSON:`,
+        contentText.slice(0, 280)
+      );
+      return null;
+    }
 
     const nextP95 = Number(parsed.next_p95_ms);
     const nextErr = Number(parsed.next_error_rate_pct);
@@ -210,6 +267,10 @@ async function queryHuggingFace(
     const conf = Number(parsed.model_confidence);
 
     if (!Number.isFinite(nextP95) || !Number.isFinite(nextErr)) {
+      console.error(
+        `[/api/terminal/execute] ${source} (${modelId}) missing numeric telemetry fields:`,
+        parsed
+      );
       return null;
     }
 
@@ -218,28 +279,37 @@ async function queryHuggingFace(
       isInvalidConfigPatch: body.is_invalid_config_patch,
     });
 
-    const clampedP95 = Math.round(clamp(nextP95, 50, 14000));
-    const clampedErr = clamp(nextErr, 0, 100);
-    const clampedAcc = Math.round(
-      clamp(Number.isFinite(acc) ? acc : 75, 0, 100)
-    );
+    const stdoutText =
+      typeof parsed.stdout === "string" && parsed.stdout.trim()
+        ? parsed.stdout.trim()
+        : `[sim] executed ${body.cli_command}`;
+    const invalidTarget = looksLikeCliError(stdoutText);
+
+    const clampedP95 = invalidTarget
+      ? Math.round(body.p95_ms)
+      : Math.round(clamp(nextP95, 50, 14000));
+    const clampedErr = invalidTarget
+      ? body.error_rate_pct
+      : clamp(nextErr, 0, 100);
+    const clampedAcc = invalidTarget
+      ? 0
+      : Math.round(clamp(Number.isFinite(acc) ? acc : 75, 0, 100));
     const clampedConf = Number(
       clamp(Number.isFinite(conf) ? conf : 0.88, 0.1, 1).toFixed(2)
     );
 
-    const stateDeltaType: StateDeltaType = classifyStateDeltaType(
-      body.p95_ms,
-      clampedP95,
-      body.error_rate_pct,
-      clampedErr,
-      actionKind
-    );
+    const stateDeltaType: StateDeltaType = invalidTarget
+      ? "diagnostic"
+      : classifyStateDeltaType(
+          body.p95_ms,
+          clampedP95,
+          body.error_rate_pct,
+          clampedErr,
+          actionKind
+        );
 
     return {
-      stdout:
-        typeof parsed.stdout === "string" && parsed.stdout.trim()
-          ? parsed.stdout.trim()
-          : `[sim] executed ${body.cli_command} (p95=${clampedP95}ms, err=${clampedErr}%)`,
+      stdout: stdoutText,
       next_p95_ms: clampedP95,
       next_error_rate_pct: clampedErr,
       accuracy_pct: clampedAcc,
@@ -249,10 +319,16 @@ async function queryHuggingFace(
           ? parsed.evaluation_reason.trim()
           : `Telemetry shifted to p95=${clampedP95}ms and err=${clampedErr}% (${stateDeltaType}).`,
       state_delta_type: stateDeltaType,
+      engineSource: "fine-tuned-llm",
       source,
       model_id: modelId,
+      invalid_target: invalidTarget,
     };
-  } catch {
+  } catch (err) {
+    console.error(
+      `[/api/terminal/execute] ${source} (${modelId}) network/timeout exception:`,
+      err instanceof Error ? err.message : String(err)
+    );
     return null;
   } finally {
     clearTimeout(timeout);
@@ -263,6 +339,28 @@ function buildDeterministicTrajectoryFallback(
   body: TerminalExecuteRequest,
   modelId: string
 ): TerminalExecuteResponse {
+  // 1. Strict hostname, subcommand & flag validation — NEVER hallucinate clues for bogus targets!
+  if (!body.is_config_patch) {
+    const strictCheck = validateCommandTargetAndFlags(body.cli_command);
+    if (!strictCheck.valid) {
+      return {
+        stdout:
+          strictCheck.error ||
+          `bash: invalid target or flag in '${body.cli_command}'`,
+        next_p95_ms: Math.round(body.p95_ms),
+        next_error_rate_pct: body.error_rate_pct,
+        accuracy_pct: 0,
+        model_confidence: 0.99,
+        evaluation_reason: `Command failed validation (${strictCheck.errorType ?? "target"} error) — no telemetry changed and no clues captured.`,
+        state_delta_type: "diagnostic",
+        engineSource: "fallback",
+        source: "deterministic-fallback",
+        model_id: modelId,
+        invalid_target: true,
+      };
+    }
+  }
+
   const history: TrajectoryNode[] = Array.isArray(body.trajectoryHistory)
     ? body.trajectoryHistory
     : [];
@@ -306,8 +404,8 @@ function buildDeterministicTrajectoryFallback(
   let modelConfidence = 0.89;
 
   if (actionKind === "remediation") {
-    // Causal lineage: if a prior cascade elevated load, remediation recovers strongly but reflects residual stabilization
-    const recoveryFactor = priorCascades > 0 && lastStep?.stateDeltaType === "cascade" ? 0.24 : 0.16;
+    const recoveryFactor =
+      priorCascades > 0 && lastStep?.stateDeltaType === "cascade" ? 0.24 : 0.16;
     nextErr = clamp(Math.min(body.error_rate_pct * recoveryFactor, 1.8), 0.1, 100);
     nextP95 = Math.round(clamp(Math.min(body.p95_ms * 0.2, 260), 130, 12000));
     stateDeltaType = "recovery";
@@ -335,7 +433,6 @@ function buildDeterministicTrajectoryFallback(
     evaluationReason = `Read-only probe confirmed ${expectedLabel || `${bn} bottleneck`} without mutating traffic (p95 ${nextP95}ms, err ${nextErr}%).`;
   }
 
-  // Score accuracy percentage based on hypothesis alignment
   const accuracyPct = exactMatch
     ? priorDiagnostics > 0 || actionKind === "remediation"
       ? 96
@@ -384,6 +481,7 @@ function buildDeterministicTrajectoryFallback(
     model_confidence: modelConfidence,
     evaluation_reason: evaluationReason,
     state_delta_type: stateDeltaType,
+    engineSource: "fallback",
     source: "deterministic-fallback",
     model_id: modelId,
   };
@@ -400,16 +498,17 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const modelId = process.env.HF_MODEL_ID?.trim() || DEFAULT_HF_MODEL;
+  const configuredModel = process.env.HF_MODEL_ID?.trim();
   const endpointUrl = process.env.HF_ENDPOINT_URL?.trim();
   const hfToken = process.env.HF_TOKEN?.trim() || "";
 
-  // 1. Try dedicated hosted LoRA adapter endpoint first if HF_ENDPOINT_URL is configured
+  // 1. LIVE LLM FIRST: Dedicated hosted LoRA endpoint (HF_ENDPOINT_URL)
   if (endpointUrl && !isPlaceholderToken(endpointUrl)) {
+    const loraModel = configuredModel || FINE_TUNED_LORA_MODEL;
     const loraResult = await queryHuggingFace(
       endpointUrl,
       hfToken,
-      modelId,
+      loraModel,
       body,
       "hf-lora"
     );
@@ -418,21 +517,42 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // 2. Fall back to Hugging Face Inference Router if HF_TOKEN is configured
+  // 2. LIVE LLM SECOND: Hugging Face Inference Router (tries configured/LoRA model, then Qwen2.5-Coder-3B-Instruct)
   if (!isPlaceholderToken(hfToken)) {
-    const routerResult = await queryHuggingFace(
-      HF_ROUTER_URL,
-      hfToken,
-      modelId,
-      body,
-      "hf-router"
+    const routerCandidates = Array.from(
+      new Set(
+        [configuredModel, FINE_TUNED_LORA_MODEL, ROUTER_BASE_MODEL].filter(
+          (m): m is string => Boolean(m)
+        )
+      )
     );
-    if (routerResult) {
-      return NextResponse.json(routerResult, { status: 200 });
+
+    for (const candidateModel of routerCandidates) {
+      const routerResult = await queryHuggingFace(
+        HF_ROUTER_URL,
+        hfToken,
+        candidateModel,
+        body,
+        "hf-router"
+      );
+      if (routerResult) {
+        return NextResponse.json(routerResult, { status: 200 });
+      }
     }
+  } else {
+    console.error(
+      "[/api/terminal/execute] HF_TOKEN missing or placeholder — skipping Hugging Face Router and falling back to deterministic telemetry engine."
+    );
   }
 
-  // 3. Always succeed locally with multi-step causal telemetry fallback
-  const fallback = buildDeterministicTrajectoryFallback(body, modelId);
+  // 3. Deterministic telemetry fallback (with strict hostname/flag/subcommand validation)
+  console.error(
+    "[/api/terminal/execute] All live Hugging Face endpoints unavailable; serving deterministic fallback for:",
+    body.cli_command
+  );
+  const fallback = buildDeterministicTrajectoryFallback(
+    body,
+    configuredModel || FINE_TUNED_LORA_MODEL
+  );
   return NextResponse.json(fallback, { status: 200 });
 }

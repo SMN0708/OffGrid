@@ -49,6 +49,7 @@ import {
   formatDynamicCliOutput,
   getPredictionChoices,
   validateCliCommand,
+  validateCommandTargetAndFlags,
   type PredictionChoice,
   type PredictionEngineState,
 } from "@/lib/predictionEngine";
@@ -642,17 +643,7 @@ export default function SimWorkspace() {
     const chosenLabel = chosenChoiceObj?.label ?? selectedPrediction;
     const chosenPlainLabel = chosenChoiceObj?.plainLabel ?? chosenLabel;
 
-    // 1. Run local deterministic prediction evaluation
-    const evalResult = evaluateAction(predState, rawInput, selectedPrediction, {
-      isConfigPatch: pendingAction.kind === "patch",
-      isValidConfigPatch:
-        pendingAction.kind === "patch" ? pendingAction.submission.passed : undefined,
-      isInvalidConfigPatch:
-        pendingAction.kind === "patch" ? !pendingAction.submission.passed : undefined,
-      label: actionLabel.replace(/^\$\s*/, "").slice(0, 14),
-    });
-
-    // 2. Call /api/terminal/execute with full prior trajectoryHistory (Step 1 -> Step N-1)
+    // 1. LIVE LLM FIRST: Call /api/terminal/execute with full prior trajectoryHistory (Step 1 -> Step N-1)
     let modelResult: TerminalExecuteResponse | null = null;
     try {
       const apiRes = await fetch("/api/terminal/execute", {
@@ -682,8 +673,105 @@ export default function SimWorkspace() {
         modelResult = (await apiRes.json()) as TerminalExecuteResponse;
       }
     } catch {
-      // Fallback gracefully to local evalResult
+      // Fallback gracefully to local validation + deterministic engine
     }
+
+    const ts = new Date().toTimeString().slice(0, 8);
+    const engineSource = modelResult?.engineSource ?? "fallback";
+    const strictCheck =
+      pendingAction.kind === "command"
+        ? validateCommandTargetAndFlags(recordedCmd)
+        : { valid: true };
+    const isInvalidTarget =
+      Boolean(modelResult?.invalid_target) ||
+      (engineSource === "fallback" && !strictCheck.valid);
+
+    // Reject non-existent hosts (e.g. fake-mongo-node-99) or unknown flags/subcommands without capturing clues
+    if (isInvalidTarget) {
+      const errOut =
+        modelResult?.stdout ||
+        strictCheck.error ||
+        `bash: invalid target or flag in '${recordedCmd}'`;
+      const errReason =
+        modelResult?.evaluation_reason ||
+        `Command failed validation (${strictCheck.errorType ?? "target"} error) — no clues captured.`;
+
+      setInvalidCommandsCount((c) => c + 1);
+      setLastEvalSummary(errReason);
+      setLastEvalPlainSummary(
+        "That command targeted a host or flag that doesn't exist in this cluster, so no clues were collected."
+      );
+      setTrajectoryHistory((prev) => [
+        ...prev,
+        {
+          stepNumber: prev.length + 1,
+          command: recordedCmd,
+          hypothesis: chosenLabel,
+          accuracyPct: 0,
+          p95Ms: predState.p95Latency,
+          prevP95Ms: predState.p95Latency,
+          errorRatePct: predState.errorRate,
+          prevErrorRatePct: predState.errorRate,
+          stateDeltaType: "diagnostic",
+          modelConfidence: modelResult?.model_confidence ?? 0.99,
+          evaluationReason: errReason,
+          inferenceSource: modelResult?.source ?? "deterministic-fallback",
+          engineSource,
+          modelId: modelResult?.model_id,
+          elapsedSec,
+        },
+      ]);
+      setTimelineEvents((prev) => [
+        ...prev,
+        {
+          step: prev.length + 1,
+          elapsedSec,
+          timestamp: ts,
+          command: recordedCmd,
+          actionKind: "neutral",
+          hypothesis: chosenLabel,
+          actualOutcome: "Command target / flag error",
+          predictionMatched: false,
+          errorRateAfter: predState.errorRate,
+          p95LatencyAfter: predState.p95Latency,
+          summary: errReason,
+        },
+      ]);
+      setSession((prev) => ({
+        ...prev,
+        commandsRun: [...prev.commandsRun, recordedCmd],
+        terminalLines: [
+          ...prev.terminalLines,
+          {
+            id: `in-bad-${Date.now()}`,
+            type: "input",
+            text: `$ ${recordedCmd}`,
+            timestamp: ts,
+          },
+          {
+            id: `err-bad-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            type: "error",
+            text: errOut,
+            timestamp: ts,
+          },
+        ],
+      }));
+      setPendingAction(null);
+      setSelectedPrediction(null);
+      setExecutingStep(false);
+      inputRef.current?.focus();
+      return;
+    }
+
+    // 2. Run local telemetry alignment for UI curves, plain-English copy, and node health
+    const evalResult = evaluateAction(predState, rawInput, selectedPrediction, {
+      isConfigPatch: pendingAction.kind === "patch",
+      isValidConfigPatch:
+        pendingAction.kind === "patch" ? pendingAction.submission.passed : undefined,
+      isInvalidConfigPatch:
+        pendingAction.kind === "patch" ? !pendingAction.submission.passed : undefined,
+      label: actionLabel.replace(/^\$\s*/, "").slice(0, 14),
+    });
 
     const nextP95Ms = modelResult?.next_p95_ms ?? evalResult.nextState.p95Latency;
     const nextErrorRatePct =
@@ -755,9 +843,9 @@ export default function SimWorkspace() {
     }
 
     const modelBadge =
-      modelResult && modelResult.source !== "deterministic-fallback"
-        ? ` · ${modelResult.model_id} (${Math.round(modelConfidence * 100)}% conf)`
-        : ` · ${accuracyPct}% acc`;
+      engineSource === "fine-tuned-llm" && modelResult
+        ? ` · LLM Physics: ${modelResult.model_id} (${Math.round(modelConfidence * 100)}% conf)`
+        : ` · Fallback (${accuracyPct}% acc)`;
 
     const calibrationTag = evalResult.predictionMatched
       ? `[CALIBRATION +15 pts${modelBadge}] ${evalReason}`
@@ -765,8 +853,6 @@ export default function SimWorkspace() {
     const plainCalibrationTag = evalResult.predictionMatched
       ? `[CALIBRATION +15 pts] Spot on: "${chosenPlainLabel}". ${evalResult.plainSummary}`
       : `[CALIBRATION] You guessed "${chosenPlainLabel}", but actually: "${evalResult.actualOutcomePlainLabel}". ${evalResult.plainSummary}`;
-
-    const ts = new Date().toTimeString().slice(0, 8);
 
     // Append structured causal lineage node to trajectoryHistory
     const newTrajectoryNode: TrajectoryNode = {
@@ -782,6 +868,8 @@ export default function SimWorkspace() {
       modelConfidence,
       evaluationReason: evalReason,
       inferenceSource: modelResult?.source ?? "deterministic-fallback",
+      engineSource,
+      modelId: modelResult?.model_id,
       elapsedSec,
     };
     setTrajectoryHistory((prev) => [...prev, newTrajectoryNode]);
@@ -863,12 +951,15 @@ export default function SimWorkspace() {
             })
           : nextSession;
 
-        // If scenario command table didn't recognize it, prefer model stdout or state-aware CLI parser
+        // Prefer live LLM stdout when fine-tuned-llm responded, or fall back to state-aware CLI parser
         const lastLine = finalSession.terminalLines[finalSession.terminalLines.length - 1];
+        const unrecognizedByTable =
+          lastLine?.type === "error" &&
+          lastLine.text.includes("command not recognized");
         if (
           !triggeredChoiceId &&
-          lastLine?.type === "error" &&
-          lastLine.text.includes("command not recognized")
+          (unrecognizedByTable ||
+            (engineSource === "fine-tuned-llm" && modelResult?.stdout?.trim()))
         ) {
           const dynamic = formatDynamicCliOutput(syncedNextState, pendingAction.rawInput);
           const resolvedStdout =
@@ -878,7 +969,9 @@ export default function SimWorkspace() {
           finalSession = {
             ...finalSession,
             terminalLines: [
-              ...finalSession.terminalLines.slice(0, -1),
+              ...(unrecognizedByTable
+                ? finalSession.terminalLines.slice(0, -1)
+                : finalSession.terminalLines),
               {
                 id: `dyn-${Date.now()}`,
                 type: dynamic.recognized || Boolean(modelResult?.stdout) ? "output" : "error",

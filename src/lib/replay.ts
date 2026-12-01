@@ -358,6 +358,8 @@ export const SAMPLE_REPLAY_PAYLOAD: ReplayPayload = {
       modelConfidence: 0.93,
       evaluationReason: "Confirmed pods healthy with 0 restarts; isolated upstream saturation.",
       inferenceSource: "hf-lora",
+      engineSource: "fine-tuned-llm",
+      modelId: "kiawebutkiawer/offgrid-terminal-sim",
       elapsedSec: 18,
     },
     {
@@ -418,6 +420,8 @@ export const SAMPLE_REPLAY_PAYLOAD: ReplayPayload = {
       modelConfidence: 0.97,
       evaluationReason: "Redis ACL guardrail locked in healthy baseline (195ms p95).",
       inferenceSource: "hf-lora",
+      engineSource: "fine-tuned-llm",
+      modelId: "kiawebutkiawer/offgrid-terminal-sim",
       elapsedSec: 164,
     },
   ],
