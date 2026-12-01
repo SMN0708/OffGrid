@@ -18,6 +18,7 @@ import {
   computeDeterministicScores,
   createInitialSession,
   executeTerminalCommand,
+  type BranchChoice,
   type LanguageCode,
   type Severity,
   type SimulationMode,
@@ -30,6 +31,30 @@ import {
   type ReplayPayload,
 } from "@/lib/replay";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
+
+function hashSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function shuffleChoices(choices: BranchChoice[], seedStr: string): BranchChoice[] {
+  if (choices.length <= 1) return choices;
+  const copy = [...choices];
+  let s = hashSeed(seedStr) || 1;
+  for (let i = copy.length - 1; i > 0; i--) {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    const rand = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    const j = Math.floor(rand * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
 
 export default function SimWorkspace() {
   const router = useRouter();
@@ -64,7 +89,7 @@ export default function SimWorkspace() {
   // Evaluation state
   const [evaluating, setEvaluating] = useState(false);
   const [evalError, setEvalError] = useState<string | null>(null);
-  const [showHint, setShowHint] = useState(initialMode === "guided");
+  const [showHint, setShowHint] = useState(false);
 
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
   const [plainOn, setPlainOn] = useState(initialMode === "guided");
@@ -79,6 +104,15 @@ export default function SimWorkspace() {
   const isTerminal = Boolean(currentNode.terminalNode);
   const totalSteps = scenario.totalSteps ?? 5;
   const stepConcepts = currentNode.concepts ?? scenario.concepts;
+
+  const shuffledChoices = useMemo(
+    () =>
+      shuffleChoices(
+        currentNode.choices,
+        `${scenario.id}:${currentNode.id}:${currentNode.stageIndex}`
+      ),
+    [scenario.id, currentNode.id, currentNode.stageIndex, currentNode.choices]
+  );
 
   // Auto-scroll terminal on new lines
   useEffect(() => {
@@ -124,7 +158,7 @@ export default function SimWorkspace() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const idx = Number(e.key) - 1;
-      const choice = currentNode.choices[idx];
+      const choice = shuffledChoices[idx];
       if (choice) {
         setLabStarted(true);
         setSession((prev) => applyDecision(prev, choice.id));
@@ -132,7 +166,7 @@ export default function SimWorkspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isTerminal, currentNode]);
+  }, [isTerminal, shuffledChoices]);
 
   // Stop audio on unmount
   useEffect(() => {
@@ -156,11 +190,12 @@ export default function SimWorkspace() {
     });
   };
 
-  // Auto-announce new stage briefing if unmuted & show updated step concepts in Guided Mode
+  // Auto-announce new stage briefing if unmuted & reset hint visibility on step change
   const prevNodeRef = useRef<string>(currentNode.id);
   useEffect(() => {
     if (prevNodeRef.current !== currentNode.id) {
       prevNodeRef.current = currentNode.id;
+      setShowHint(false);
       if (session.mode === "guided" && !isTerminal && currentNode.concepts?.length) {
         setConceptsOpen(true);
       }
@@ -209,6 +244,7 @@ export default function SimWorkspace() {
     setVoiceState("idle");
     setElapsedSec(0);
     setEvalError(null);
+    setShowHint(false);
     if (session.mode === "guided") {
       setLabStarted(false);
       setConceptsOpen(true);
@@ -724,7 +760,9 @@ export default function SimWorkspace() {
                   [
                     ["The situation", currentNode.plainBrief.situation],
                     ["The stakes", currentNode.plainBrief.stakes],
-                    ["Your first step", currentNode.plainBrief.firstStep],
+                    ...(session.mode === "guided"
+                      ? ([["Your first step", currentNode.plainBrief.firstStep]] as const)
+                      : []),
                   ] as const
                 ).map(([k, v]) => (
                   <div key={k}>
@@ -768,7 +806,7 @@ export default function SimWorkspace() {
                   onClick={() => setShowHint((h) => !h)}
                   className="rounded-full bg-[#F3EEFF] px-4 py-1.5 text-xs font-bold hover:bg-[#E8DFFF]"
                 >
-                  {showHint ? "Hide hint" : "Need a hint?"}
+                  {showHint ? "Hide hint" : "Show Hint"}
                 </button>
               )}
             </div>
@@ -782,7 +820,7 @@ export default function SimWorkspace() {
           {!isTerminal ? (
             <div className={`${card} p-5 space-y-2`}>
               <h3 className="text-sm font-extrabold">Pick a fix</h3>
-              {currentNode.choices.map((choice, i) => (
+              {shuffledChoices.map((choice, i) => (
                 <button
                   key={choice.id}
                   type="button"
