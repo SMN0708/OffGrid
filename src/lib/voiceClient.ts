@@ -14,18 +14,16 @@ export interface VoicePlaybackCallbacks {
 
 class VoiceController {
   private currentAudio: HTMLAudioElement | null = null;
-  private currentObjectUrl: string | null = null;
   private textTimer: ReturnType<typeof setTimeout> | null = null;
+  private audioCache = new Map<string, string>();
+  private requestSeq = 0;
 
   stop(): void {
+    this.requestSeq += 1;
     if (this.currentAudio) {
       this.currentAudio.pause();
-      this.currentAudio.src = "";
+      this.currentAudio.currentTime = 0;
       this.currentAudio = null;
-    }
-    if (this.currentObjectUrl) {
-      URL.revokeObjectURL(this.currentObjectUrl);
-      this.currentObjectUrl = null;
     }
     if (this.textTimer) {
       clearTimeout(this.textTimer);
@@ -46,50 +44,89 @@ class VoiceController {
     callbacks: VoicePlaybackCallbacks
   ): Promise<void> {
     this.stop();
-    callbacks.onStateChange("loading", "Connecting dispatch voice...");
+    const mySeq = this.requestSeq;
+    const cacheKey = `${language}:${text}`;
+
+    // Replay cached ElevenLabs audio immediately if available
+    const cachedUrl = this.audioCache.get(cacheKey);
+    if (cachedUrl) {
+      await this.playAudioUrl(cachedUrl, "ElevenLabs Voice", mySeq, callbacks);
+      return;
+    }
+
+    callbacks.onStateChange("loading", "Synthesizing voice...");
 
     try {
-      const res = await fetch("/api/voice", {
+      const res = await fetch("/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, language }),
       });
 
+      if (mySeq !== this.requestSeq) return;
+
       const contentType = res.headers.get("content-type") || "";
       if (res.ok && contentType.includes("audio/")) {
         const blob = await res.blob();
+        if (mySeq !== this.requestSeq) return;
+
         const url = URL.createObjectURL(blob);
-        this.currentObjectUrl = url;
-        const audio = new Audio(url);
-        this.currentAudio = audio;
+        this.audioCache.set(cacheKey, url);
+        const modelHeader = res.headers.get("x-voice-model");
+        const note = modelHeader
+          ? `ElevenLabs (${modelHeader})`
+          : "ElevenLabs Voice";
 
-        callbacks.onStateChange("elevenlabs", "ElevenLabs Multilingual v2");
-        audio.onended = () => {
-          callbacks.onStateChange("idle");
-          callbacks.onEnd();
-        };
-        audio.onerror = () => {
-          this.speakWithBrowserFallback(text, language, callbacks);
-        };
-
-        try {
-          await audio.play();
-          return;
-        } catch {
-          // Autoplay blocked -> instant browser/text fallback
-          this.speakWithBrowserFallback(text, language, callbacks);
-          return;
-        }
+        await this.playAudioUrl(url, note, mySeq, callbacks);
+        return;
       }
 
-      // Server returned JSON fallback payload
-      this.speakWithBrowserFallback(text, language, callbacks);
+      // Silent emergency fallback only when API key is missing or ElevenLabs returns an error
+      this.speakWithEmergencyFallback(text, language, callbacks);
     } catch {
-      this.speakWithBrowserFallback(text, language, callbacks);
+      if (mySeq !== this.requestSeq) return;
+      this.speakWithEmergencyFallback(text, language, callbacks);
     }
   }
 
-  private speakWithBrowserFallback(
+  private async playAudioUrl(
+    url: string,
+    note: string,
+    seq: number,
+    callbacks: VoicePlaybackCallbacks
+  ): Promise<void> {
+    if (seq !== this.requestSeq) return;
+    const audio = new Audio(url);
+    this.currentAudio = audio;
+
+    audio.onended = () => {
+      if (seq !== this.requestSeq) return;
+      callbacks.onStateChange("idle");
+      callbacks.onEnd();
+    };
+    audio.onerror = () => {
+      if (seq !== this.requestSeq) return;
+      callbacks.onStateChange("idle");
+      callbacks.onEnd();
+    };
+
+    try {
+      await audio.play();
+      if (seq !== this.requestSeq) {
+        audio.pause();
+        return;
+      }
+      callbacks.onStateChange("elevenlabs", note);
+    } catch {
+      // Browser blocked autoplay before user gesture — stay idle instead of falling back to robotic speech
+      if (seq !== this.requestSeq) return;
+      this.currentAudio = null;
+      callbacks.onStateChange("idle", "Click Listen to play audio");
+      callbacks.onEnd();
+    }
+  }
+
+  private speakWithEmergencyFallback(
     text: string,
     language: LanguageCode,
     callbacks: VoicePlaybackCallbacks
@@ -102,7 +139,7 @@ class VoiceController {
         synth.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
         utterance.lang = meta.bcp47;
-        utterance.rate = language === "en" ? 1.04 : 0.98;
+        utterance.rate = language === "en" ? 1.0 : 0.96;
 
         const voices = synth.getVoices();
         const langPrefix = meta.bcp47.split("-")[0].toLowerCase();
@@ -116,10 +153,7 @@ class VoiceController {
         let started = false;
         utterance.onstart = () => {
           started = true;
-          callbacks.onStateChange(
-            "browser-speech",
-            `Browser Speech (${meta.bcp47})`
-          );
+          callbacks.onStateChange("browser-speech", "Emergency browser voice");
         };
         utterance.onend = () => {
           callbacks.onStateChange("idle");
@@ -131,7 +165,6 @@ class VoiceController {
 
         synth.speak(utterance);
 
-        // If browser blocks speechSynthesis or has no voice for kn-IN/hi-IN, smoothly show live text fallback
         setTimeout(() => {
           if (!started && !synth.speaking) {
             this.triggerTextFallback(text, callbacks);
