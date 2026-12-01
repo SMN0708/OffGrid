@@ -35,6 +35,7 @@ import {
   type PostmortemCoaching,
   type ReplayPayload,
 } from "@/lib/replay";
+import { saveIncidentRun } from "@/lib/incidentRuns";
 import {
   classifyStateDeltaType,
   type TerminalExecuteResponse,
@@ -186,6 +187,7 @@ export default function SimWorkspace() {
 
   const terminalEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const autoSavedTerminalRef = useRef<boolean>(false);
 
   const scenario = SCENARIOS[session.scenarioId] ?? SCENARIOS["pay-409"];
   const currentNode = scenario.nodes[session.currentNodeId];
@@ -1513,6 +1515,7 @@ export default function SimWorkspace() {
     setSandboxSessionId(`og-${Math.random().toString(36).slice(2, 10)}`);
     setSandboxCwd("/workspace");
     setSubmittedRootCause("");
+    autoSavedTerminalRef.current = false;
     setPendingAction(null);
     setSelectedPrediction(null);
     setLastEvalSummary(null);
@@ -1668,17 +1671,32 @@ export default function SimWorkspace() {
         },
       };
 
-      saveReplayLocally(payload);
-      const urlPayload: ReplayPayload =
-        timelineEvents.length > 14 || trajectoryHistory.length > 14
-          ? {
-              ...payload,
-              timeline: timelineEvents.slice(-14),
-              trajectoryHistory: trajectoryHistory.slice(-14),
-            }
-          : payload;
-      const encoded = encodeReplayPayload(urlPayload);
-      router.push(`/replay?data=${encoded}`);
+      const saveRes = await saveIncidentRun({
+        payload,
+        finalP95Ms: predState.p95Latency,
+        calibrationPoints: predState.calibrationPoints,
+      });
+
+      if (saveRes.savedToSupabase) {
+        router.push(`/report/${saveRes.id}`);
+      } else {
+        const finalPayload: ReplayPayload = {
+          ...payload,
+          id: saveRes.id,
+          candidateName: saveRes.handleUsed,
+        };
+        saveReplayLocally(finalPayload);
+        const urlPayload: ReplayPayload =
+          timelineEvents.length > 14 || trajectoryHistory.length > 14
+            ? {
+                ...finalPayload,
+                timeline: timelineEvents.slice(-14),
+                trajectoryHistory: trajectoryHistory.slice(-14),
+              }
+            : finalPayload;
+        const encoded = encodeReplayPayload(urlPayload);
+        router.push(`/report/${saveRes.id}?data=${encoded}`);
+      }
     } catch (err) {
       setEvalError(
         err instanceof Error ? err.message : "Could not generate replay scorecard"
@@ -1686,6 +1704,15 @@ export default function SimWorkspace() {
       setEvaluating(false);
     }
   };
+
+  // Automatically persist the user-bound incident_runs row & open /report/[id] upon reaching a terminal node
+  useEffect(() => {
+    if (isTerminal && !autoSavedTerminalRef.current && !evaluating) {
+      autoSavedTerminalRef.current = true;
+      void handleGenerateScorecard();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTerminal]);
 
   const filteredLogs = useMemo(() => {
     return session.logs.filter((log) => {

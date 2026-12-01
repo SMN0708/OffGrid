@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowRight, Compass, Flame, Trophy } from "lucide-react";
+import { ArrowRight, Compass, Flame, ShieldCheck, Sparkles, Trophy } from "lucide-react";
+import type { User } from "@supabase/supabase-js";
 import {
   getScenariosForMode,
   GUIDED_SCENARIOS,
@@ -12,6 +13,8 @@ import {
   type SimulationMode,
 } from "@/data/scenarios";
 import { CASE_STUDIES } from "@/data/realWorld";
+import { getSupabaseClient } from "@/lib/supabase";
+import AuthButton, { AuthModal } from "@/components/AuthButton";
 
 const MODES: {
   id: SimulationMode;
@@ -58,6 +61,39 @@ export default function LandingPage() {
   );
   const [language, setLanguage] = useState<LanguageCode>("en");
   const [candidateName, setCandidateName] = useState<string>("");
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    let mounted = true;
+    const syncUser = (u: User | null) => {
+      if (!mounted) return;
+      setAuthUser(u);
+      if (u) {
+        const defaultName =
+          (typeof u.user_metadata?.full_name === "string" &&
+            u.user_metadata.full_name.trim()) ||
+          u.email?.split("@")[0] ||
+          "";
+        if (defaultName) {
+          setCandidateName((prev) => (prev.trim() ? prev : defaultName));
+        }
+      }
+    };
+
+    void supabase.auth.getUser().then(({ data }) => syncUser(data.user ?? null));
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      syncUser(session?.user ?? null);
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
 
   const activeScenarios = getScenariosForMode(selectedMode);
 
@@ -90,18 +126,32 @@ export default function LandingPage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F3EEFF] text-[#24112B]">
-      <header className="mx-auto w-full max-w-6xl px-4 sm:px-6 h-20 flex items-center justify-between">
+      <header className="mx-auto w-full max-w-6xl px-4 sm:px-6 h-20 flex items-center justify-between gap-3">
         <Link href="/" className="text-xl font-extrabold tracking-tight">
           offgrid
         </Link>
-        <Link
-          href="/replay"
-          className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-semibold shadow-sm hover:shadow transition"
-        >
-          <Trophy className="h-4 w-4" />
-          See a sample result
-        </Link>
+        <div className="flex items-center gap-2.5">
+          <Link
+            href="/replay"
+            className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs sm:text-sm font-semibold shadow-sm hover:shadow transition"
+          >
+            <Trophy className="h-4 w-4" />
+            <span className="hidden sm:inline">See a sample result</span>
+            <span className="sm:hidden">Leaderboard</span>
+          </Link>
+          <AuthButton
+            user={authUser}
+            onOpenModal={() => setAuthModalOpen(true)}
+            onAuthChange={(u) => setAuthUser(u)}
+          />
+        </div>
       </header>
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={(u) => setAuthUser(u)}
+      />
 
       <main className="flex-1 mx-auto max-w-6xl w-full px-4 sm:px-6 pb-16 space-y-16">
         <section className="grid lg:grid-cols-[1.15fr_1fr] gap-10 items-center pt-6">
@@ -153,6 +203,31 @@ export default function LandingPage() {
             </div>
 
             <div>
+              {!authUser ? (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="mb-4 w-full text-left rounded-2xl border border-[#24112B]/12 bg-[#F3EEFF]/80 hover:bg-[#E8DFFF] px-3.5 py-2.5 flex items-center justify-between gap-3 transition group"
+                >
+                  <span className="flex items-center gap-2 text-xs font-medium text-[#24112B]/85">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#1E6DB3]" />
+                    <span>
+                      Sign in to automatically save lab reports &amp; track your calibration score
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[11px] font-bold text-[#24112B] group-hover:translate-x-0.5 transition-transform">
+                    Sign in →
+                  </span>
+                </button>
+              ) : (
+                <div className="mb-4 rounded-2xl border border-[#1F6E58]/20 bg-[#1F6E58]/8 px-3.5 py-2 flex items-center gap-2 text-xs text-[#1F6E58] font-medium">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    Signed in as <strong>{authUser.email}</strong> — reports save automatically
+                  </span>
+                </div>
+              )}
+
               <div
                 role="tablist"
                 aria-label="Practice mode"

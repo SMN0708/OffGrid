@@ -30,45 +30,92 @@ import {
   INTERVIEW_FORMATS,
 } from "@/data/realWorld";
 import IncidentPostmortem from "@/components/IncidentPostmortem";
+import RunHistoryAndLeaderboard from "@/components/RunHistoryAndLeaderboard";
+import { fetchIncidentRunById } from "@/lib/incidentRuns";
 
-export default function ReplayScorecard() {
+interface ReplayScorecardProps {
+  reportId?: string;
+}
+
+export default function ReplayScorecard({ reportId }: ReplayScorecardProps) {
   const searchParams = useSearchParams();
   const encodedData = searchParams.get("data");
 
   const [replay, setReplay] = useState<ReplayPayload>(SAMPLE_REPLAY_PAYLOAD);
+  const [loadingReport, setLoadingReport] = useState(Boolean(reportId));
+  const [notFoundError, setNotFoundError] = useState<string | null>(null);
   const [isDemoReplay, setIsDemoReplay] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [activeStepIdx, setActiveStepIdx] = useState(0);
 
   useEffect(() => {
-    if (encodedData) {
-      const decoded = decodeReplayPayload(encodedData);
-      if (decoded) {
-        // Enrich with full local timeline/telemetry if saved locally under this ID
-        const localMatch = loadReplayLocally(decoded.id);
-        setReplay(localMatch ?? decoded);
-        setIsDemoReplay(false);
+    let cancelled = false;
+
+    const load = async () => {
+      if (reportId) {
+        setLoadingReport(true);
+        setNotFoundError(null);
+        const res = await fetchIncidentRunById(reportId);
+        if (cancelled) return;
+        if (res.replay) {
+          setReplay(res.replay);
+          setIsDemoReplay(false);
+          setLoadingReport(false);
+          return;
+        }
+        if (encodedData) {
+          const decoded = decodeReplayPayload(encodedData);
+          if (decoded) {
+            setReplay(decoded);
+            setIsDemoReplay(false);
+            setLoadingReport(false);
+            return;
+          }
+        }
+        setNotFoundError(res.error || "Could not find this lab report.");
+        setLoadingReport(false);
         return;
       }
-    }
-    const localLatest = loadReplayLocally();
-    if (localLatest) {
-      setReplay(localLatest);
-      setIsDemoReplay(false);
-    } else {
-      setReplay(SAMPLE_REPLAY_PAYLOAD);
-      setIsDemoReplay(true);
-    }
-  }, [encodedData]);
+
+      if (encodedData) {
+        const decoded = decodeReplayPayload(encodedData);
+        if (decoded) {
+          const localMatch = loadReplayLocally(decoded.id);
+          setReplay(localMatch ?? decoded);
+          setIsDemoReplay(false);
+          return;
+        }
+      }
+      const localLatest = loadReplayLocally();
+      if (localLatest) {
+        setReplay(localLatest);
+        setIsDemoReplay(false);
+      } else {
+        setReplay(SAMPLE_REPLAY_PAYLOAD);
+        setIsDemoReplay(true);
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [reportId, encodedData]);
 
   const shareableUrl = useMemo(() => {
+    if (reportId) {
+      if (typeof window !== "undefined") {
+        return `${window.location.origin}/report/${reportId}`;
+      }
+      return `/report/${reportId}`;
+    }
     const encoded = encodeReplayPayload(replay);
     if (typeof window !== "undefined") {
       return `${window.location.origin}/replay?data=${encoded}`;
     }
     return `/replay?data=${encoded}`;
-  }, [replay]);
+  }, [replay, reportId]);
 
   const handleCopyLink = async () => {
     try {
@@ -219,6 +266,29 @@ export default function ReplayScorecard() {
       </header>
 
       <main className="flex-1 mx-auto max-w-7xl w-full px-4 sm:px-6 py-8 space-y-8">
+        {loadingReport && (
+          <div className="rounded-3xl bg-white p-10 text-center font-mono text-sm text-[#24112B]/70 shadow-sm">
+            Loading permanent lab report from Supabase ({reportId})...
+          </div>
+        )}
+
+        {notFoundError && !loadingReport && (
+          <div className="rounded-3xl border border-[#FF5A36]/30 bg-white p-8 text-center space-y-3 shadow-sm">
+            <h1 className="text-xl font-extrabold text-[#24112B]">Lab Report Not Found</h1>
+            <p className="text-sm text-[#24112B]/65">
+              {notFoundError} (ID: <code>{reportId}</code>)
+            </p>
+            <Link
+              href="/"
+              className="inline-flex items-center gap-2 rounded-full bg-[#24112B] px-5 py-2.5 text-xs font-bold text-white"
+            >
+              Back to OffGrid Home
+            </Link>
+          </div>
+        )}
+
+        {!loadingReport && !notFoundError && (
+        <>
         {isDemoReplay && (
           <div className="print:hidden rounded-xl border border-transparent bg-amber-100 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800">
             <span>
@@ -414,6 +484,17 @@ export default function ReplayScorecard() {
 
         {/* Dynamic Telemetry-Backed SRE Incident Postmortem */}
         <IncidentPostmortem replay={replay} />
+
+        {/* My Lab Reports & Top 5 Global Leaderboard (Supabase) */}
+        <RunHistoryAndLeaderboard
+          currentReportId={reportId ?? replay.id}
+          onRunClaimed={(claimedHandle) =>
+            setReplay((prev) => ({
+              ...prev,
+              candidateName: claimedHandle,
+            }))
+          }
+        />
 
         {/* Your decisions, step by step */}
         <section className="print:hidden rounded-3xl bg-white shadow-[0_6px_24px_-12px_rgba(36,17,43,0.18)] p-6 space-y-5">
@@ -618,6 +699,8 @@ export default function ReplayScorecard() {
             ))}
           </div>
         </section>
+        </>
+        )}
       </main>
 
     </div>
