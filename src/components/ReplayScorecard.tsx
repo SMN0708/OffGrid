@@ -23,6 +23,7 @@ import {
   loadReplayLocally,
   type ReplayPayload,
 } from "@/lib/replay";
+import { computeRunScore } from "@/lib/scoring";
 import {
   CASE_STUDIES,
   FORMAT_NOTE,
@@ -111,11 +112,61 @@ export default function ReplayScorecard() {
     replay.evaluation.decisionReviews[activeStepIdx] ??
     replay.evaluation.decisionReviews[0];
 
+  const computedBreakdowns = useMemo(() => {
+    if (replay.breakdowns) return replay.breakdowns;
+    if (replay.telemetry) {
+      return computeRunScore({
+        ...replay.telemetry,
+        finalStatus: replay.finalStatus,
+      }).breakdowns;
+    }
+    const target = 180;
+    const overtime = Math.max(0, replay.elapsedSec - target);
+    return {
+      diagnostics: "Telemetry from sample run",
+      mitigation: "Telemetry from sample run",
+      composure:
+        overtime > 0
+          ? `+${overtime}s overtime (-${Math.floor(overtime / 10)})`
+          : `Within ${target}s SLA`,
+      communication: "Mental-model check verified",
+      mttr:
+        overtime > 0
+          ? `Target SLA: ${target}s (+${overtime}s overtime)`
+          : `Target SLA: ${target}s (within SLA)`,
+    };
+  }, [replay.breakdowns, replay.telemetry, replay.finalStatus, replay.elapsedSec]);
+
+  const isOvertime =
+    replay.telemetry
+      ? replay.telemetry.elapsedSeconds > replay.telemetry.targetSlaSeconds
+      : replay.elapsedSec > 180;
+
   const dimensions = [
-    { label: "Diagnostics", value: replay.scores.diagnostics, color: "bg-[#3898EC]" },
-    { label: "Mitigation", value: replay.scores.mitigation, color: "bg-[#1F6E58]" },
-    { label: "Composure", value: replay.scores.composure, color: "bg-[#FF5A36]" },
-    { label: "Communication", value: replay.scores.communication, color: "bg-[#24112B]" },
+    {
+      label: "Diagnostics (25%)",
+      value: replay.scores.diagnostics,
+      color: "bg-[#3898EC]",
+      note: computedBreakdowns.diagnostics,
+    },
+    {
+      label: "Mitigation (30%)",
+      value: replay.scores.mitigation,
+      color: "bg-[#1F6E58]",
+      note: computedBreakdowns.mitigation,
+    },
+    {
+      label: "Composure & MTTR (25%)",
+      value: replay.scores.composure,
+      color: "bg-[#FF5A36]",
+      note: computedBreakdowns.composure,
+    },
+    {
+      label: "Communication (20%)",
+      value: replay.scores.communication,
+      color: "bg-[#24112B]",
+      note: computedBreakdowns.communication,
+    },
   ];
 
   return (
@@ -224,9 +275,20 @@ export default function ReplayScorecard() {
                 <p className="text-sm text-[#1F6E58] font-medium mt-0.5">
                   {replay.evaluation.archetype}
                 </p>
-                <p className="text-xs text-[#24112B]/60 mt-1">
-                  {replay.scenarioTitle} · Resolved in {replay.elapsedSec}s ·{" "}
-                  {replay.commandsCount} CLI commands
+                <p className="text-xs text-[#24112B]/60 mt-1 flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {replay.scenarioTitle} · Resolved in {replay.elapsedSec}s
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+                      isOvertime
+                        ? "bg-[#FF5A36]/15 text-[#C2381B]"
+                        : "bg-[#1F6E58]/12 text-[#1F6E58]"
+                    }`}
+                  >
+                    {computedBreakdowns.mttr}
+                  </span>
+                  <span>· {replay.commandsCount} CLI commands</span>
                 </p>
               </div>
 
@@ -235,18 +297,26 @@ export default function ReplayScorecard() {
                 <span className="font-mono text-3xl font-extrabold text-[#24112B] leading-none">
                   {replay.evaluation.overallScore}
                 </span>
-                <span className="font-mono text-xs font-bold text-[#1F6E58] mt-1">
+                <span
+                  className={`font-mono text-xs font-bold mt-1 ${
+                    replay.evaluation.grade === "S" || replay.evaluation.grade === "A" || replay.evaluation.grade === "A+"
+                      ? "text-[#1F6E58]"
+                      : replay.evaluation.grade === "B" || replay.evaluation.grade === "B+"
+                      ? "text-[#1E6DB3]"
+                      : "text-[#C2381B]"
+                  }`}
+                >
                   GRADE {replay.evaluation.grade}
                 </span>
               </div>
             </div>
 
-            {/* 4-Axis Dimension Bars */}
-            <div className="space-y-3">
+            {/* 4-Axis Dimension Bars with Deduction / SLA Breakdowns */}
+            <div className="space-y-3.5">
               {dimensions.map((dim) => (
                 <div key={dim.label}>
                   <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="text-[#24112B]/80 font-medium">{dim.label}</span>
+                    <span className="text-[#24112B]/80 font-semibold">{dim.label}</span>
                     <span className="font-mono font-bold text-[#24112B]">
                       {dim.value}/100
                     </span>
@@ -257,6 +327,9 @@ export default function ReplayScorecard() {
                       style={{ width: `${dim.value}%` }}
                     />
                   </div>
+                  <p className="mt-1 text-[11px] leading-4 text-[#24112B]/60">
+                    {dim.note}
+                  </p>
                 </div>
               ))}
             </div>

@@ -5,6 +5,7 @@ import type {
   MetricSnapshot,
   SimulationMode,
 } from "@/data/scenarios";
+import type { PillarBreakdowns, RunTelemetry } from "@/lib/scoring";
 
 export interface GeminiDecisionReview {
   nodeTitle: string;
@@ -15,7 +16,7 @@ export interface GeminiDecisionReview {
 
 export interface EvaluationResult {
   overallScore: number;
-  grade: "S" | "A+" | "A" | "B+" | "B" | "C";
+  grade: "S" | "A+" | "A" | "B+" | "B" | "C" | "D";
   archetype: string;
   executiveSummary: string;
   strengths: string[];
@@ -45,6 +46,8 @@ export interface ReplayPayload {
   finalMetrics: MetricSnapshot;
   decisions: DecisionRecord[];
   scores: DeterministicScoreSummary;
+  telemetry?: RunTelemetry;
+  breakdowns?: PillarBreakdowns;
   evaluation: EvaluationResult;
 }
 

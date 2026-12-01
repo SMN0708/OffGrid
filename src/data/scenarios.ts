@@ -203,7 +203,7 @@ export interface DeterministicScoreSummary {
   mitigation: number;
   composure: number;
   communication: number;
-  grade: "S" | "A+" | "A" | "B+" | "B" | "C";
+  grade: "S" | "A+" | "A" | "B+" | "B" | "C" | "D";
   archetype: string;
   tags: string[];
 }

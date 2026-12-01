@@ -17,7 +17,6 @@ import {
   LANGUAGE_META,
   SCENARIOS,
   applyDecision,
-  computeDeterministicScores,
   createInitialSession,
   executeTerminalCommand,
   matchesSubStepCommand,
@@ -34,6 +33,7 @@ import {
   type EvaluationResult,
   type ReplayPayload,
 } from "@/lib/replay";
+import { computeRunScore, type RunTelemetry } from "@/lib/scoring";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
 import {
   createInitialPredictionState,
@@ -132,6 +132,19 @@ export default function SimWorkspace() {
   const [resolutionMode, setResolutionMode] = useState<"engineer" | "mcq">("engineer");
   const [completedSubStepIds, setCompletedSubStepIds] = useState<string[]>([]);
   const [justUnlockedSubStepId, setJustUnlockedSubStepId] = useState<string | null>(null);
+
+  // Real mistake & SLA telemetry for accurate grading
+  const [wrongPredictionsCount, setWrongPredictionsCount] = useState(0);
+  const [diagnosticWrongPredictions, setDiagnosticWrongPredictions] = useState(0);
+  const [mitigationWrongPredictions, setMitigationWrongPredictions] = useState(0);
+  const [destructiveActionsCount, setDestructiveActionsCount] = useState(0);
+  const [invalidCommandsCount, setInvalidCommandsCount] = useState(0);
+  const [usedHintsCount, setUsedHintsCount] = useState(0);
+  const [mentalModelAttempts, setMentalModelAttempts] = useState(0);
+  const [peakErrorRate, setPeakErrorRate] = useState<number>(() => {
+    const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
+    return sc.nodes[sc.startNodeId].metrics.errorRate;
+  });
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
     return createInitialPredictionState(sc, sc.nodes[sc.startNodeId]);
@@ -199,6 +212,13 @@ export default function SimWorkspace() {
   useEffect(() => {
     terminalEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [session.terminalLines]);
+
+  // Continuously track highest error rate reached during the run
+  useEffect(() => {
+    setPeakErrorRate((prev) =>
+      Math.max(prev, predState.errorRate, session.metrics.errorRate)
+    );
+  }, [predState.errorRate, session.metrics.errorRate]);
 
   // Reset stage countdown on node change
   useEffect(() => {
@@ -323,7 +343,10 @@ export default function SimWorkspace() {
         !isTerminal
       ) {
         e.preventDefault();
-        setShowCommandHints((v) => !v);
+        setShowCommandHints((v) => {
+          if (!v) setUsedHintsCount((c) => c + 1);
+          return !v;
+        });
         return;
       }
 
@@ -460,6 +483,7 @@ export default function SimWorkspace() {
     ];
     const validation = validateCliCommand(trimmed, nodeCommands);
     if (!validation.valid) {
+      setInvalidCommandsCount((c) => c + 1);
       const ts = new Date().toTimeString().slice(0, 8);
       setSession((prev) => ({
         ...prev,
@@ -578,6 +602,32 @@ export default function SimWorkspace() {
 
     setPredState(evalResult.nextState);
     setLastEvalSummary(evalResult.summary);
+
+    // Record real mistake telemetry (wrong predictions & destructive/wrong-target actions)
+    if (!evalResult.predictionMatched) {
+      setWrongPredictionsCount((c) => c + 1);
+      const isMitigation =
+        pendingAction.kind === "patch" ||
+        pendingAction.kind === "choice" ||
+        evalResult.actionKind === "remediation" ||
+        evalResult.actionKind === "destructive";
+      if (isMitigation) {
+        setMitigationWrongPredictions((c) => c + 1);
+      } else {
+        setDiagnosticWrongPredictions((c) => c + 1);
+      }
+    }
+
+    const chosenChoice =
+      pendingAction.kind === "choice"
+        ? currentNode.choices.find((c) => c.id === pendingAction.choiceId)
+        : undefined;
+    if (
+      evalResult.actionKind === "destructive" ||
+      (chosenChoice && !chosenChoice.isOptimal)
+    ) {
+      setDestructiveActionsCount((c) => c + 1);
+    }
 
     const calibrationTag = evalResult.predictionMatched
       ? `[CALIBRATION +15 pts] Prediction matched (${selectedPrediction.replace("_", " ")}).`
@@ -811,6 +861,7 @@ export default function SimWorkspace() {
     if (!currentNode.explainBack || explainChecking) return;
     setExplainChecking(true);
     setLabStarted(true);
+    setMentalModelAttempts((c) => c + 1);
     try {
       const res = await fetch("/api/check-model", {
         method: "POST",
@@ -851,6 +902,14 @@ export default function SimWorkspace() {
     setResolutionMode("engineer");
     setCompletedSubStepIds([]);
     setJustUnlockedSubStepId(null);
+    setWrongPredictionsCount(0);
+    setDiagnosticWrongPredictions(0);
+    setMitigationWrongPredictions(0);
+    setDestructiveActionsCount(0);
+    setInvalidCommandsCount(0);
+    setUsedHintsCount(0);
+    setMentalModelAttempts(0);
+    setPeakErrorRate(scenario.nodes[scenario.startNodeId].metrics.errorRate);
     setPendingAction(null);
     setSelectedPrediction(null);
     setLastEvalSummary(null);
@@ -878,9 +937,39 @@ export default function SimWorkspace() {
     setEvaluating(true);
     setEvalError(null);
 
-    const deterministicScores = computeDeterministicScores(session);
     const finalStatus =
       session.status === "ACTIVE" ? "RESOLVED" : session.status;
+
+    const runTelemetry: RunTelemetry = {
+      elapsedSeconds: Math.max(1, elapsedSec),
+      targetSlaSeconds: 180,
+      wrongPredictionsCount,
+      diagnosticWrongPredictions,
+      mitigationWrongPredictions,
+      destructiveActionsCount,
+      invalidCommandsCount,
+      usedBeginnerMcq: session.usedMcqAssist,
+      usedHintsCount,
+      mentalModelAttempts,
+      peakErrorRate: Math.max(peakErrorRate, predState.errorRate, session.metrics.errorRate),
+      finalStatus,
+    };
+
+    const computed = computeRunScore(
+      runTelemetry,
+      session.decisions.flatMap((d) => d.tags)
+    );
+
+    const deterministicScores = {
+      overall: computed.overall,
+      diagnostics: computed.diagnostics,
+      mitigation: computed.mitigation,
+      composure: computed.composure,
+      communication: computed.communication,
+      grade: computed.grade,
+      archetype: computed.archetype,
+      tags: computed.tags,
+    };
 
     try {
       const res = await fetch("/api/evaluate", {
@@ -891,12 +980,13 @@ export default function SimWorkspace() {
           mode: session.mode,
           candidateName: session.candidateName,
           finalStatus,
-          elapsedSec: Math.max(1, elapsedSec),
+          elapsedSec: runTelemetry.elapsedSeconds,
           commandsRun: session.commandsRun,
           cluesDiscovered: session.cluesDiscovered.map((c) => c.label),
           finalMetrics: session.metrics,
           decisions: session.decisions,
           deterministicScores,
+          runTelemetry,
         }),
       });
 
@@ -917,18 +1007,24 @@ export default function SimWorkspace() {
         language,
         candidateName: session.candidateName,
         finalStatus,
-        elapsedSec: Math.max(1, elapsedSec),
+        elapsedSec: runTelemetry.elapsedSeconds,
         commandsCount: session.commandsRun.length,
         cluesDiscovered: session.cluesDiscovered.map((c) => c.label),
         finalMetrics: session.metrics,
         decisions: session.decisions,
         scores: {
           ...deterministicScores,
-          overall: evaluation.overallScore,
-          grade: evaluation.grade,
-          archetype: evaluation.archetype,
+          overall: computed.overall,
+          grade: computed.grade,
+          archetype: evaluation.archetype || computed.archetype,
         },
-        evaluation,
+        telemetry: runTelemetry,
+        breakdowns: computed.breakdowns,
+        evaluation: {
+          ...evaluation,
+          overallScore: computed.overall,
+          grade: computed.grade,
+        },
       };
 
       saveReplayLocally(payload);
@@ -1218,7 +1314,12 @@ export default function SimWorkspace() {
               {!isTerminal && (
                 <button
                   type="button"
-                  onClick={() => setShowCommandHints((v) => !v)}
+                  onClick={() =>
+                    setShowCommandHints((v) => {
+                      if (!v) setUsedHintsCount((c) => c + 1);
+                      return !v;
+                    })
+                  }
                   className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-200 hover:bg-white/20 transition"
                 >
                   <span>{showCommandHints ? "Hide Command Hints" : "Show Command Hints"}</span>
@@ -1523,7 +1624,12 @@ export default function SimWorkspace() {
               {session.mode === "guided" && !isTerminal && (
                 <button
                   type="button"
-                  onClick={() => setShowHint((h) => !h)}
+                  onClick={() =>
+                    setShowHint((h) => {
+                      if (!h) setUsedHintsCount((c) => c + 1);
+                      return !h;
+                    })
+                  }
                   className="rounded-full bg-[#F3EEFF] px-4 py-1.5 text-xs font-bold hover:bg-[#E8DFFF]"
                 >
                   {showHint ? "Hide hint" : "Show Hint"}

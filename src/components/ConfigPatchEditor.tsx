@@ -1,22 +1,30 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, Play, RotateCcw, XCircle } from "lucide-react";
+import { CheckCircle2, Play, RotateCcw, Send, XCircle } from "lucide-react";
 import type { ConfigPatchDef } from "@/data/scenarios";
 
-interface LoadTestMetric {
+export interface LoadTestMetric {
   label: string;
   value: string;
   ok: boolean;
 }
 
-interface LoadTestResult {
+export interface LoadTestResult {
   passed: boolean;
   summary: string;
   metrics: LoadTestMetric[];
 }
 
-function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestResult {
+export interface PatchSubmission {
+  filename: string;
+  code: string;
+  passed: boolean;
+  summary: string;
+  choiceId: string;
+}
+
+export function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestResult {
   if (patch.validatorId === "pay-redis-json") {
     try {
       const parsed = JSON.parse(rawCode) as Record<string, unknown>;
@@ -31,37 +39,66 @@ function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestResult {
       const jitterOk = Number.isFinite(jitterMs) && jitterMs >= 100;
 
       const passed = lookupFixed && poolOk && jitterOk && idemp;
-      const redisCpu = lookupFixed ? "32%" : "99% (blocked)";
-      const waiters = lookupFixed && poolOk ? "0" : "1,842";
-      const dupes = idemp ? "0" : "184 DUPLICATES!";
-      const p99 = passed ? "218ms" : lookupFixed && !jitterOk ? "1,940ms" : "4,420ms";
-
       const issues: string[] = [];
       if (!lookupFixed) issues.push('Change "redis_lookup_mode" to "EXISTS" (or roll back to "v2.18.3")');
       if (!idemp) issues.push('Keep "idempotency_enabled": true so shoppers aren\'t double-charged');
-      if (!jitterOk) issues.push('Set "retry_jitter_ms" to at least 100ms to prevent a thundering herd');
+      if (!jitterOk) issues.push('Set "retry_jitter_ms" to at least 100ms');
       if (!poolOk) issues.push('Keep "pool_max" between 200 and 2000');
 
       return {
         passed,
         summary: passed
-          ? "Load test PASSED! Fast O(1) EXISTS + jitter cleared all 1,842 Redis waiters with zero duplicate charges."
-          : `Load test FAILED: ${issues[0]}.`,
+          ? "Config valid! Fast O(1) EXISTS + jitter clears all 1,842 Redis waiters with zero duplicate charges."
+          : `Unsafe config: ${issues[0]}.`,
         metrics: [
-          { label: "Redis CPU", value: redisCpu, ok: lookupFixed },
-          { label: "Pool Waiters", value: waiters, ok: lookupFixed && poolOk },
-          { label: "Double Charges", value: dupes, ok: idemp },
-          { label: "p99 Latency", value: p99, ok: passed },
+          { label: "Redis CPU", value: lookupFixed ? "32%" : "99% (blocked)", ok: lookupFixed },
+          { label: "Pool Waiters", value: lookupFixed && poolOk ? "0" : "1,842", ok: lookupFixed && poolOk },
+          { label: "Double Charges", value: idemp ? "0" : "184 DUPLICATES!", ok: idemp },
+          { label: "p95 Latency", value: passed ? "195ms" : "3,980ms", ok: passed },
         ],
       };
     } catch {
       return {
         passed: false,
-        summary: "Invalid JSON syntax — check commas and quotes before running the load test.",
+        summary: "Invalid JSON syntax — check commas and quotes before applying.",
         metrics: [
           { label: "Config Parse", value: "SYNTAX ERR", ok: false },
           { label: "Redis CPU", value: "99%", ok: false },
         ],
+      };
+    }
+  }
+
+  if (patch.validatorId === "auth-cdn-json") {
+    try {
+      const parsed = JSON.parse(rawCode) as Record<string, unknown>;
+      const purge = parsed.purge_edge_cache === true;
+      const ttl = Number(parsed.cache_control_max_age_sec ?? 86400);
+      const forceRotate = parsed.force_vault_rotate_v3 === true;
+
+      const ttlOk = Number.isFinite(ttl) && ttl >= 10 && ttl <= 120;
+      const passed = purge && ttlOk && !forceRotate;
+      const issues: string[] = [];
+      if (!purge) issues.push('Set "purge_edge_cache": true to flush the stale v1 key list');
+      if (!ttlOk) issues.push('Lower "cache_control_max_age_sec" to <= 120 (e.g. 60)');
+      if (forceRotate) issues.push('Keep "force_vault_rotate_v3": false so existing sessions stay valid');
+
+      return {
+        passed,
+        summary: passed
+          ? "CDN policy valid! Global purge + 60s TTL syncs v1 & v2 across 12/12 POPs with 0% logouts."
+          : `Unsafe policy: ${issues[0]}.`,
+        metrics: [
+          { label: "Edge JWKS", value: purge ? "v1 + v2 synced" : "v1 only (stale)", ok: purge },
+          { label: "CDN TTL", value: `${Number.isFinite(ttl) ? ttl : "?"}s`, ok: ttlOk },
+          { label: "401 Error Rate", value: passed ? "0.0%" : "41.2%", ok: passed },
+        ],
+      };
+    } catch {
+      return {
+        passed: false,
+        summary: "Invalid JSON syntax — check commas and quotes before applying.",
+        metrics: [{ label: "Config Parse", value: "SYNTAX ERR", ok: false }],
       };
     }
   }
@@ -78,31 +115,51 @@ function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestResult {
 
     const passed = hasCreateIndex && hasConcurrently && hasOrdersTable && hasCustomer && hasStatus;
     const issues: string[] = [];
-    if (!hasCreateIndex || !hasOrdersTable) issues.push("Must be a CREATE INDEX statement on the `orders` table");
-    if (!hasConcurrently) issues.push("Add `CONCURRENTLY` right after `CREATE INDEX` so live checkouts aren't write-locked!");
-    if (!hasCustomer || !hasStatus) issues.push("Include both `customer_id` and `status` in the composite index columns");
+    if (!hasCreateIndex || !hasOrdersTable) issues.push("Must be a CREATE INDEX statement on `orders`");
+    if (!hasConcurrently) issues.push("Add `CONCURRENTLY` right after `CREATE INDEX` to avoid write-locking checkouts!");
+    if (!hasCustomer || !hasStatus) issues.push("Include both `customer_id` and `status` in the composite index");
 
     return {
       passed,
       summary: passed
-        ? "Migration test PASSED! Lock-free concurrent composite index cuts filter query from 14.8s to 4ms."
-        : `Migration test FAILED: ${issues[0]}.`,
+        ? "Migration valid! Lock-free concurrent composite index cuts filter query from 14.8s to 4ms."
+        : `Unsafe migration: ${issues[0]}.`,
       metrics: [
-        {
-          label: "Write Lock",
-          value: hasConcurrently ? "0ms (lock-free)" : "185s BLOCKED!",
-          ok: hasConcurrently,
-        },
+        { label: "Write Lock", value: hasConcurrently ? "0ms (lock-free)" : "185s BLOCKED!", ok: hasConcurrently },
         {
           label: "Query Plan",
           value: hasCustomer && hasStatus && hasOrdersTable ? "Index Scan (4ms)" : "Seq Scan (14.8s)",
           ok: hasCustomer && hasStatus && hasOrdersTable,
         },
-        {
-          label: "Checkout p99",
-          value: passed ? "172ms" : "8,900ms",
-          ok: passed,
-        },
+        { label: "Checkout p95", value: passed ? "160ms" : "7,400ms", ok: passed },
+      ],
+    };
+  }
+
+  if (patch.validatorId === "k8s-deploy-yaml") {
+    const getVal = (key: string): string => {
+      const re = new RegExp(`^\\s*${key}\\s*:\\s*([^#\\n]+)`, "mi");
+      const m = rawCode.match(re);
+      return m ? m[1].trim().replace(/['"]/g, "").toLowerCase() : "";
+    };
+    const tag = getVal("image_tag");
+    const mode = getVal("upload_mode");
+    const tagOk = tag === "v1.9.2";
+    const modeOk = mode === "streaming" || mode === "stream";
+    const passed = tagOk && modeOk;
+
+    const issues: string[] = [];
+    if (!tagOk) issues.push('Roll back `image_tag` from `v1.9.3` to `v1.9.2`');
+    if (!modeOk) issues.push('Change `upload_mode` to `streaming` so 25MB files don\'t blow past 512Mi RAM');
+
+    return {
+      passed,
+      summary: passed
+        ? "Manifest valid! Streaming v1.9.2 keeps pod memory flat at ~96Mi/512Mi with zero OOMKills."
+        : `Unsafe manifest: ${issues[0]}.`,
+      metrics: [
+        { label: "Pod Memory", value: passed ? "96Mi / 512Mi" : "600Mi -> OOMKilled!", ok: passed },
+        { label: "Pod Status", value: passed ? "3/3 Running" : "CrashLoopBackOff", ok: passed },
       ],
     };
   }
@@ -129,30 +186,18 @@ function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestResult {
   if (!delayOk) issues.push("Set `retry_backoff_ms` to at least 500 (e.g. 1000)");
   if (!strategyOk) issues.push("Change `backoff_strategy` from `none` to `exponential`");
   if (!jitter) issues.push("Set `jitter: true` so workers don't retry in lockstep");
-  if (!dlq) issues.push("Set `dlq_enabled: true` so failing jobs move to the Dead-Letter Queue");
-  if (!retriesOk) issues.push("Cap `max_retries` between 3 and 10 (50 causes retry storms)");
+  if (!dlq) issues.push("Set `dlq_enabled: true` to isolate failing messages");
+  if (!retriesOk) issues.push("Cap `max_retries` between 3 and 10");
 
   return {
     passed,
     summary: passed
-      ? "Load test PASSED! Outbound rate dropped to 820 req/s with 0% partner 429s and DLQ active."
-      : `Load test FAILED: ${issues[0]}.`,
+      ? "Queue config valid! Outbound rate drops to 820 req/s with 0% partner 429s and DLQ active."
+      : `Unsafe queue config: ${issues[0]}.`,
     metrics: [
-      {
-        label: "Outbound Rate",
-        value: delayOk && strategyOk ? "820 req/s" : "18,400 req/s",
-        ok: delayOk && strategyOk,
-      },
-      {
-        label: "Partner 429s",
-        value: delayOk && jitter && strategyOk ? "0.0%" : "68% BLOCKED",
-        ok: delayOk && jitter && strategyOk,
-      },
-      {
-        label: "DLQ Isolation",
-        value: dlq ? "Enabled" : "Disabled",
-        ok: dlq,
-      },
+      { label: "Outbound Rate", value: delayOk && strategyOk ? "820 req/s" : "18,400 req/s", ok: delayOk && strategyOk },
+      { label: "Partner 429s", value: delayOk && jitter && strategyOk ? "0.0%" : "68% BLOCKED", ok: delayOk && jitter && strategyOk },
+      { label: "DLQ Isolation", value: dlq ? "Enabled" : "Disabled", ok: dlq },
     ],
   };
 }
@@ -160,21 +205,33 @@ function evaluatePatch(patch: ConfigPatchDef, rawCode: string): LoadTestResult {
 interface ConfigPatchEditorProps {
   patch: ConfigPatchDef;
   disabled?: boolean;
-  onApplyOptimal: (choiceId: string) => void;
-  onApplyRisky?: (choiceId: string) => void;
+  onRequestApply: (submission: PatchSubmission) => void;
 }
 
 export default function ConfigPatchEditor({
   patch,
   disabled,
-  onApplyOptimal,
-  onApplyRisky,
+  onRequestApply,
 }: ConfigPatchEditorProps) {
   const [code, setCode] = useState(patch.initialContent);
   const [result, setResult] = useState<LoadTestResult | null>(null);
 
   const handleTest = () => {
     setResult(evaluatePatch(patch, code));
+  };
+
+  const handleApplyClick = () => {
+    const evalRes = evaluatePatch(patch, code);
+    setResult(evalRes);
+    onRequestApply({
+      filename: patch.filename,
+      code,
+      passed: evalRes.passed,
+      summary: evalRes.summary,
+      choiceId: evalRes.passed
+        ? patch.optimalChoiceId
+        : patch.riskyChoiceId ?? patch.optimalChoiceId,
+    });
   };
 
   return (
@@ -220,32 +277,19 @@ export default function ConfigPatchEditor({
           type="button"
           disabled={disabled}
           onClick={handleTest}
-          className="inline-flex items-center gap-1.5 rounded-full bg-[#24112B] px-4 py-2 text-xs font-bold text-white hover:bg-[#3a1c45] disabled:opacity-40 transition"
+          className="inline-flex items-center gap-1.5 rounded-full bg-[#F3EEFF] px-4 py-2 text-xs font-bold text-[#24112B] hover:bg-[#E8DFFF] disabled:opacity-40 transition"
         >
-          <Play className="h-3.5 w-3.5" /> Test Under Load
+          <Play className="h-3.5 w-3.5" /> Dry-Run Test
         </button>
 
-        {result?.passed && (
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => onApplyOptimal(patch.optimalChoiceId)}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#1F6E58] px-4 py-2 text-xs font-bold text-white hover:brightness-110 disabled:opacity-40 transition"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5" /> Deploy Passing Patch
-          </button>
-        )}
-
-        {result && !result.passed && patch.riskyChoiceId && onApplyRisky && (
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => onApplyRisky(patch.riskyChoiceId!)}
-            className="rounded-full bg-[#FF5A36]/12 px-3 py-2 text-[11px] font-bold text-[#C2381B] hover:bg-[#FF5A36]/20 transition"
-          >
-            Force Deploy Anyway (Risky)
-          </button>
-        )}
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={handleApplyClick}
+          className="inline-flex items-center gap-1.5 rounded-full bg-[#24112B] px-4 py-2 text-xs font-bold text-white hover:bg-[#3a1c45] disabled:opacity-40 transition"
+        >
+          <Send className="h-3.5 w-3.5" /> Apply Patch
+        </button>
       </div>
 
       {result && (

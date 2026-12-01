@@ -8,6 +8,7 @@ import {
   type SimulationMode,
 } from "@/data/scenarios";
 import type { EvaluationResult } from "@/lib/replay";
+import { computeRunScore, type RunTelemetry } from "@/lib/scoring";
 
 export const runtime = "nodejs";
 
@@ -22,6 +23,7 @@ interface EvaluateRequestBody {
   finalMetrics: MetricSnapshot;
   decisions: DecisionRecord[];
   deterministicScores: DeterministicScoreSummary;
+  runTelemetry?: RunTelemetry;
 }
 
 function isPlaceholderKey(key: string | undefined): boolean {
@@ -35,14 +37,69 @@ function isPlaceholderKey(key: string | undefined): boolean {
 }
 
 function buildDeterministicEvaluation(body: EvaluateRequestBody): EvaluationResult {
-  const { deterministicScores, decisions, cluesDiscovered, finalStatus, mode, commandsRun } =
+  const { decisions, cluesDiscovered, finalStatus, mode, commandsRun, runTelemetry } =
     body;
+
+  const computed = runTelemetry
+    ? computeRunScore(
+        { ...runTelemetry, finalStatus },
+        body.deterministicScores.tags
+      )
+    : null;
+
+  const deterministicScores = computed
+    ? {
+        overall: computed.overall,
+        diagnostics: computed.diagnostics,
+        mitigation: computed.mitigation,
+        composure: computed.composure,
+        communication: computed.communication,
+        grade: computed.grade,
+        archetype: computed.archetype,
+        tags: computed.tags,
+      }
+    : body.deterministicScores;
 
   const optimalCount = decisions.filter((d) => d.isOptimal).length;
   const totalDecisions = Math.max(1, decisions.length);
 
   const strengths: string[] = [];
   const blindSpots: string[] = [];
+
+  if (runTelemetry) {
+    if (runTelemetry.wrongPredictionsCount === 0 && commandsRun.length > 0) {
+      strengths.push("High mental-model calibration: zero wrong predictions across the incident.");
+    } else if (runTelemetry.wrongPredictionsCount > 0) {
+      blindSpots.push(
+        `${runTelemetry.wrongPredictionsCount} inaccurate prediction(s) during the Prediction Gate—verify telemetry before projecting impact.`
+      );
+    }
+    if (runTelemetry.elapsedSeconds > runTelemetry.targetSlaSeconds) {
+      const overtime = runTelemetry.elapsedSeconds - runTelemetry.targetSlaSeconds;
+      blindSpots.push(
+        `Resolved in ${runTelemetry.elapsedSeconds}s (+${overtime}s over the ${runTelemetry.targetSlaSeconds}s target SLA).`
+      );
+    } else {
+      strengths.push(
+        `Fast MTTR: resolved in ${runTelemetry.elapsedSeconds}s, within the ${runTelemetry.targetSlaSeconds}s target SLA.`
+      );
+    }
+    if (runTelemetry.invalidCommandsCount > 0) {
+      blindSpots.push(
+        `${runTelemetry.invalidCommandsCount} unrecognized/misspelled CLI command(s) slowed triage.`
+      );
+    }
+    if (runTelemetry.usedBeginnerMcq) {
+      blindSpots.push(
+        "Relied on Beginner MCQ assist; try solving purely in Engineer Mode next run to maximize Mitigation & Independence."
+      );
+    }
+    if (runTelemetry.destructiveActionsCount > 0) {
+      blindSpots.push(
+        `${runTelemetry.destructiveActionsCount} destructive or wrong-service action(s) amplified incident blast radius.`
+      );
+    }
+  }
 
   if (cluesDiscovered.length >= 2) {
     strengths.push(
@@ -188,12 +245,12 @@ export async function POST(req: NextRequest) {
 
 Return ONLY valid JSON matching this exact schema (no markdown fences):
 {
-  "overallScore": number (0-100, stay within +/-8 points of deterministic baseline ${body.deterministicScores.overall}),
-  "grade": "S" | "A+" | "A" | "B+" | "B" | "C",
+  "overallScore": ${fallbackResult.overallScore},
+  "grade": "${fallbackResult.grade}",
   "archetype": string (3-5 words describing their debugging style),
-  "executiveSummary": string (2 concise sentences tailored to their actual commands and choices),
+  "executiveSummary": string (2 concise sentences tailored to their actual commands, mistakes, and MTTR),
   "strengths": string[] (2-3 concrete bullet items referencing exact commands/decisions),
-  "blindSpots": string[] (1-2 constructive bullet items),
+  "blindSpots": string[] (1-2 constructive bullet items referencing any overtime, typos, wrong predictions, cascades, or MCQ assist),
   "decisionReviews": [
     {
       "nodeTitle": string,
@@ -215,7 +272,8 @@ CANDIDATE TELEMETRY:
 - Mode: ${body.mode}
 - Final Status: ${body.finalStatus}
 - Total Duration: ${body.elapsedSec}s
-- Deterministic Baseline: ${JSON.stringify(body.deterministicScores)}
+- Weighted Pillar Scores: ${JSON.stringify(body.deterministicScores)}
+- Real Mistake & SLA Telemetry: ${JSON.stringify(body.runTelemetry ?? null)}
 - Terminal Commands Run: ${JSON.stringify(body.commandsRun)}
 - Forensic Clues Discovered: ${JSON.stringify(body.cluesDiscovered)}
 - Final Production Metrics: ${JSON.stringify(body.finalMetrics)}
@@ -249,11 +307,8 @@ CANDIDATE TELEMETRY:
     const parsed = JSON.parse(rawText) as Omit<EvaluationResult, "source">;
 
     const merged: EvaluationResult = {
-      overallScore:
-        typeof parsed.overallScore === "number"
-          ? Math.max(0, Math.min(100, Math.round(parsed.overallScore)))
-          : fallbackResult.overallScore,
-      grade: parsed.grade || fallbackResult.grade,
+      overallScore: fallbackResult.overallScore,
+      grade: fallbackResult.grade,
       archetype: parsed.archetype || fallbackResult.archetype,
       executiveSummary: parsed.executiveSummary || fallbackResult.executiveSummary,
       strengths:
