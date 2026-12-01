@@ -94,6 +94,24 @@ export interface ExplainBackPrompt {
   idealExplanation: string;
 }
 
+export interface SubStepBeginnerOption {
+  id: string;
+  label: string;
+  summary: string;
+  command: string;
+  choiceId?: string;
+}
+
+export interface SubStepDef {
+  id: string;
+  label: string;
+  requiredCommandFamily: string[];
+  unlockedHint: string;
+  findingSummary: string;
+  beginnerOptions: SubStepBeginnerOption[];
+  isFinalAction?: boolean;
+}
+
 export interface ScenarioNode {
   id: string;
   stageIndex: number;
@@ -103,6 +121,7 @@ export interface ScenarioNode {
   briefing: Record<LanguageCode, string>;
   guidedHint: string;
   runbookSuggestions?: string[];
+  subSteps?: SubStepDef[];
   concepts?: ConceptItem[];
   sandboxType?: SandboxType;
   configPatch?: ConfigPatchDef;
@@ -245,6 +264,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-1-triage": {
         id: "stage-1-triage",
         stageIndex: 1,
+        subSteps: [{"id":"pay-1-pods","label":"Inspect checkout-api pod health & restarts","requiredCommandFamily":["kubectl get","k get","kubectl top","kubectl describe","top"],"unlockedHint":"Verify whether checkout pods are crashing or saturating CPU.","findingSummary":"Checkout pods are Running (0 crashes); CPU saturation sits on redis-idempotency-0.","beginnerOptions":[{"id":"p1a","label":"Inspect cluster pod status & restarts","summary":"Query Kubernetes pod readiness, restart counts, and CPU load.","command":"kubectl get pods"},{"id":"p1b","label":"Check live TCP socket connections","summary":"Inspect open and time-wait TCP socket counts on the host.","command":"ss -s"},{"id":"p1c","label":"Check overall host process load","summary":"View top CPU and memory consumers across running processes.","command":"top"}]},{"id":"pay-1-db","label":"Check primary Postgres latency & lock status","requiredCommandFamily":["pg_stat_activity","psql"],"unlockedHint":"Rule out the payments database before pivoting to cache.","findingSummary":"Postgres primary is healthy (44% connections, 18ms p95, 0 blocked locks).","beginnerOptions":[{"id":"p1d","label":"Inspect PostgreSQL active queries & locks","summary":"Query pg_stat_activity for connection utilization and p95 latency.","command":"pg_stat_activity --summary"},{"id":"p1e","label":"Check pod CPU/memory top metrics","summary":"Inspect per-container resource usage across the cluster.","command":"kubectl top pods"},{"id":"p1f","label":"Probe edge HTTP response headers","summary":"Send a HEAD request to inspect upstream HTTP status codes.","command":"curl -I https://api.finpulse.in/v1/health/upi"}]},{"id":"pay-1-act","label":"Target the bottleneck layer or take initial action","requiredCommandFamily":["redis-cli","redis info","kubectl rollout","rds-ctl"],"unlockedHint":"Pivot investigation to Redis or execute your chosen stage-1 action.","findingSummary":"Focused diagnostics directly on the Redis cache pool.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Verify pod health and restart counts before assuming a service crash.","Check primary database query latency and lock counts to rule out Postgres.","Target the saturated layer without causing a cold-start connection storm."],
         sandboxType: "pool",
         title: "Triage & Blast Radius",
@@ -433,6 +453,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-2-redis-pool": {
         id: "stage-2-redis-pool",
         stageIndex: 2,
+        subSteps: [{"id":"pay-2-redis","label":"Inspect Redis client pool & slowlog","requiredCommandFamily":["redis-cli","redis info","redis slowlog"],"unlockedHint":"Check connected clients, blocked waiters, and slowlog entries.","findingSummary":"9,980/10,000 clients connected; O(N) `KEYS idemp:upi:*` blocking Redis at 184ms.","beginnerOptions":[{"id":"p2a","label":"Inspect Redis active clients & slowlog","summary":"Read connected_clients, blocked waiters, and top slowlog commands.","command":"redis-cli info clients"},{"id":"p2b","label":"Check live TCP socket queues","summary":"Inspect established and queued TCP sockets.","command":"ss -s"},{"id":"p2c","label":"Check pod restart counts","summary":"Verify whether checkout pods restarted during the spike.","command":"kubectl get pods"}]},{"id":"pay-2-act","label":"Trace the blocking Redis command to its source","requiredCommandFamily":["git log","git diff","curl -x post","flags"],"unlockedHint":"Check recent deploys for the KEYS regression before mutating flags.","findingSummary":"Moved to inspect recent checkout-api deployment commits.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Verify active client counts, blocked waiters, and slowlog metrics before mutating state.","Identify whether single-threaded cache saturation comes from traffic volume or an O(N) command.","Avoid disabling financial idempotency guards under active retry load."],
         sandboxType: "pool",
         title: "Cache Pool Bottleneck",
@@ -568,6 +589,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-2-thundering-herd": {
         id: "stage-2-thundering-herd",
         stageIndex: 2,
+        subSteps: [{"id":"pay-2h-redis","label":"Verify active Redis saturation after restarts","requiredCommandFamily":["redis-cli","redis info"],"unlockedHint":"Check whether Redis client slots are still saturated.","findingSummary":"10,000/10,000 Redis client slots maxed out; KEYS scan still active.","beginnerOptions":[{"id":"p2ha","label":"Inspect Redis active client saturation","summary":"Check connected_clients and slowlog after pod restarts.","command":"redis-cli info clients"},{"id":"p2hb","label":"Check host CPU load","summary":"Inspect CPU saturation across processes.","command":"top"}]},{"id":"pay-2h-act","label":"Isolate the root regression instead of cycling pods","requiredCommandFamily":["git log","git diff","flushall"],"unlockedHint":"Inspect the latest release commit before taking destructive cache actions.","findingSummary":"Shifted from restarts to inspecting the release commit.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Stop cycling pods so fresh instances do not multiply reconnect pressure.","Inspect cache slowlogs and recent deployment changes to find the root regression.","Preserve live idempotency keys rather than clearing cache memory."],
         title: "Recovering from Restart Stampede",
         subtitle:
@@ -678,6 +700,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-3-code-diff": {
         id: "stage-3-code-diff",
         stageIndex: 3,
+        subSteps: [{"id":"pay-3-diff","label":"Inspect recent checkout-api code diff","requiredCommandFamily":["git diff","git log","cat deploy.diff"],"unlockedHint":"Review the commit deployed 12 minutes ago (release v2.18.4).","findingSummary":"Commit 8a4f21c swapped O(1) EXISTS for O(N) KEYS and removed retry jitter.","beginnerOptions":[{"id":"p3a","label":"Inspect latest release diff","summary":"View line-by-line code changes shipped in v2.18.4.","command":"git diff HEAD~1"},{"id":"p3b","label":"Check Redis slowlog again","summary":"Confirm KEYS scan frequency on redis-idempotency-0.","command":"redis-cli slowlog get"},{"id":"p3c","label":"Inspect pod resource usage","summary":"Check CPU/RAM pressure across checkout pods.","command":"kubectl top pods"}]},{"id":"pay-3-act","label":"Prepare safe mitigation for release v2.18.4","requiredCommandFamily":["kubectl rollout","flushall"],"unlockedHint":"Verify rollout revision history before applying the mitigation patch.","findingSummary":"Confirmed revision 41 (v2.18.3) is ready for mitigation.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect the latest release diff to pinpoint what changed in the idempotency lookup path.","Confirm whether both lookup complexity and retry backoff behavior regressed.","Verify a clean previous revision exists before initiating mitigation."],
         sandboxType: "idempotency",
         title: "Code Regression Diff",
@@ -789,6 +812,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-3-duplicate-debits": {
         id: "stage-3-duplicate-debits",
         stageIndex: 3,
+        subSteps: [{"id":"pay-3d-diff","label":"Verify the v2.18.4 regression commit","requiredCommandFamily":["git diff","git log","cat deploy.diff"],"unlockedHint":"Confirm the code change so rollback restores safe idempotency.","findingSummary":"Confirmed commit 8a4f21c introduced the slow KEYS lookup.","beginnerOptions":[{"id":"p3da","label":"Inspect latest release diff","summary":"Confirm the exact lookup change in v2.18.4.","command":"git diff HEAD~1"},{"id":"p3db","label":"Check database queries","summary":"Inspect settlement ledger activity in Postgres.","command":"pg_stat_activity"}]},{"id":"pay-3d-act","label":"Contain duplicate charges and prepare rollback","requiredCommandFamily":["flags set","ledger","echo"],"unlockedHint":"Restore idempotency protection and reconcile duplicate debits.","findingSummary":"Idempotency restored and automated refunds queued.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Confirm the exact deployment commit responsible for the Redis regression.","Restore duplicate-payment protection and start ledger reconciliation immediately.","Prepare to roll back the checkout deployment once idempotency is back on."],
         title: "Containing Duplicate Charges",
         subtitle:
@@ -892,6 +916,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-4-mitigation": {
         id: "stage-4-mitigation",
         stageIndex: 4,
+        subSteps: [{"id":"pay-4-envoy","label":"Check Envoy retry amplification stats","requiredCommandFamily":["curl","envoy","ss"],"unlockedHint":"Inspect how much of incoming load is queued client retries.","findingSummary":"64% of inbound traffic is client retries; rollback + jitter required.","beginnerOptions":[{"id":"p4a","label":"Inspect Envoy edge retry metrics","summary":"Check upstream retry volume and retry ratio at the edge proxy.","command":"curl -s envoy:9901/stats"},{"id":"p4b","label":"Check live socket queue state","summary":"Inspect active and time-wait TCP sockets.","command":"ss -s"}]},{"id":"pay-4-patch","label":"Patch checkout config & deploy mitigation","requiredCommandFamily":["kubectl rollout undo","redis_lookup_mode","v2.18.3"],"unlockedHint":"Complete the explain-back check, patch checkout-config.json (or run rollout undo), and apply.","findingSummary":"Fast EXISTS lookup and retry jitter restored; Redis CPU dropped to 32%.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Eliminate the O(N) cache scan while keeping payment idempotency enabled.","Restore retry jitter so queued clients drain smoothly instead of slamming Redis.","Validate your patched configuration under simulated load before deploying."],
         sandboxType: "idempotency",
         explainBack: {
@@ -1030,6 +1055,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-5-verify": {
         id: "stage-5-verify",
         stageIndex: 5,
+        subSteps: [{"id":"pay-5-health","label":"Verify live checkout health endpoint","requiredCommandFamily":["curl"],"unlockedHint":"Probe the checkout health endpoint to verify latency and pool usage.","findingSummary":"Health endpoint returned 200 OK (v2.18.3, 42/500 pool, 218ms p99).","beginnerOptions":[{"id":"p5a","label":"Probe checkout health endpoint","summary":"Verify active version, Redis pool usage, and p99 latency.","command":"curl -s http://checkout-api:8080/health"},{"id":"p5b","label":"Check pod statuses","summary":"Confirm all checkout pods are Running cleanly.","command":"kubectl get pods"}]},{"id":"pay-5-rca","label":"Lock down Redis ACL guardrail & close incident","requiredCommandFamily":["redis-cli acl","statuspage resolve"],"unlockedHint":"Prevent future KEYS regressions via Redis ACL and submit the RCA.","findingSummary":"Redis ACL hardened and incident closed with RCA.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Probe the live checkout health endpoint to verify pool utilization and latency.","Lock down dangerous O(N) cache commands via ACL guardrails before closing.","Record a concise post-mortem summary once end-to-end health is confirmed."],
         title: "Verification & Guardrail",
         subtitle:
@@ -1305,6 +1331,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-1": {
         id: "auth-stage-1",
         stageIndex: 1,
+        subSteps: [{"id":"auth-1-curl","label":"Inspect 401 response headers on Mumbai gateway","requiredCommandFamily":["curl"],"unlockedHint":"Send a HEAD request to see the exact auth rejection header.","findingSummary":"bom-01 returned 401 Unauthorized: unknown kid 'key-2026-11-v2'.","beginnerOptions":[{"id":"a1a","label":"Probe Mumbai edge profile endpoint","summary":"Inspect HTTP status and WWW-Authenticate headers.","command":"curl -I https://api.cloudmesh.io/v1/profile"},{"id":"a1b","label":"Check pod health across cluster","summary":"Verify whether identity service pods are running.","command":"kubectl get pods"},{"id":"a1c","label":"Inspect host CPU load","summary":"Check process load across edge services.","command":"top"}]},{"id":"auth-1-act","label":"Decide next diagnostic or key action","requiredCommandFamily":["vault","curl","echo"],"unlockedHint":"Compare Vault signing keys against public JWKS before rotating keys again.","findingSummary":"Isolated unknown kid v2 and pivoted to comparing Vault vs JWKS.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect raw HTTP response headers from the Mumbai edge gateway to isolate the 401 reason.","Check which signing key ID (kid) is being rejected before mutating Vault keys.","Avoid extra key rotations until edge verification state is understood."],
         title: "Triage Edge Errors",
         subtitle:
@@ -1422,6 +1449,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-2": {
         id: "auth-stage-2",
         stageIndex: 2,
+        subSteps: [{"id":"auth-2-vault","label":"Inspect active signing key versions in Vault","requiredCommandFamily":["vault read","vault"],"unlockedHint":"Check which key IDs Vault is signing with and publishing at origin.","findingSummary":"Vault active_signing_kid is v2, and origin publishes both v1 and v2.","beginnerOptions":[{"id":"a2a","label":"Read Vault transit signing keys","summary":"Check latest_version and active signing key IDs in Vault KMS.","command":"vault read transit/keys/jwt-prod"},{"id":"a2b","label":"Check identity pod metrics","summary":"Inspect CPU and memory load on auth containers.","command":"kubectl top pods"}]},{"id":"auth-2-jwks","label":"Fetch public /.well-known/jwks.json payload","requiredCommandFamily":["curl"],"unlockedHint":"Compare the public JWKS list served at the edge against Vault.","findingSummary":"Public JWKS response only contains v1; key v2 is missing!","beginnerOptions":[{"id":"a2c","label":"Fetch public JWKS key list","summary":"Download /.well-known/jwks.json as seen by edge gateways.","command":"curl -s https://auth.cloudmesh.io/.well-known/jwks.json"},{"id":"a2d","label":"Check live TCP socket counts","summary":"Inspect active network connections.","command":"ss -s"}]},{"id":"auth-2-act","label":"Investigate why public JWKS omits v2","requiredCommandFamily":["curl -si","curl -i","kubectl rollout","echo"],"unlockedHint":"Check edge caching headers before restarting healthy origin servers.","findingSummary":"Pivoted to inspect CDN cache headers on jwks.json.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Compare active signing keys in Vault against the public key list served to gateways.","Determine whether the origin auth service is missing the new key or an intermediary is hiding it.","Avoid restarting origin servers if they already publish both key versions."],
         sandboxType: "jwks-ttl",
         title: "Compare Signing Key vs. Public List",
@@ -1550,6 +1578,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-3": {
         id: "auth-stage-3",
         stageIndex: 3,
+        subSteps: [{"id":"auth-3-headers","label":"Inspect CDN Cache-Control & X-Cache headers","requiredCommandFamily":["curl"],"unlockedHint":"Fetch response headers for /.well-known/jwks.json to check cache TTL.","findingSummary":"X-Cache: HIT (age=3120s) with Cache-Control: public, max-age=86400 (24h).","beginnerOptions":[{"id":"a3a","label":"Inspect JWKS HTTP cache headers","summary":"Check X-Cache, Age, and Cache-Control headers on jwks.json.","command":"curl -sI https://auth.cloudmesh.io/.well-known/jwks.json"},{"id":"a3b","label":"Re-read Vault transit key state","summary":"Verify signing key configuration in Vault.","command":"vault read transit/keys/jwt-prod"}]},{"id":"auth-3-act","label":"Check edge POP consistency & prepare cache fix","requiredCommandFamily":["cdnctl","echo"],"unlockedHint":"Verify edge POP cache status before choosing a purge or waiting.","findingSummary":"Confirmed 24h CDN TTL root cause across edge POPs.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect edge HTTP caching headers (hit status, age, and cache duration) on the key list endpoint.","Check whether the configured cache lifetime outlasts the key rotation window.","Verify global POP consistency before applying an edge cache policy change."],
         sandboxType: "jwks-ttl",
         title: "Inspect Cache Headers",
@@ -1665,6 +1694,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-4": {
         id: "auth-stage-4",
         stageIndex: 4,
+        subSteps: [{"id":"auth-4-pops","label":"Verify global CDN POP sync state","requiredCommandFamily":["cdnctl"],"unlockedHint":"Check how many edge POPs are serving the stale v1-only key list.","findingSummary":"12/12 edge POPs are currently serving stale v1-only jwks.json.","beginnerOptions":[{"id":"a4a","label":"Check global edge POP cache status","summary":"List which CDN regions hold stale JWKS copies.","command":"cdnctl status --pops=all"},{"id":"a4b","label":"Inspect Mumbai edge headers again","summary":"Verify current Cache-Control age on bom-01.","command":"curl -sI https://auth.cloudmesh.io/.well-known/jwks.json"}]},{"id":"auth-4-patch","label":"Patch CDN cache policy & apply purge","requiredCommandFamily":["cdnctl purge","max-age=60","purge_edge_cache"],"unlockedHint":"Complete the explain-back check, patch cdn-jwks-policy.json (or purge via CLI), and apply.","findingSummary":"Purged jwks.json globally and lowered TTL to 60s; 401 errors dropped to 0%.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Invalidate the stale public key list across edge POPs without rotating keys again.","Lower the edge cache lifetime so future rotations propagate within a minute.","Confirm active sessions remain valid with zero forced logouts."],
         sandboxType: "jwks-ttl",
         explainBack: {
@@ -1798,6 +1828,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-5": {
         id: "auth-stage-5",
         stageIndex: 5,
+        subSteps: [{"id":"auth-5-verify","label":"Re-verify jwks.json serves both v1 & v2","requiredCommandFamily":["curl"],"unlockedHint":"Confirm fresh Cache-Control max-age=60 and both key IDs live.","findingSummary":"12/12 edge POPs synced with v1 + v2, TTL=60s, and 0.0% 401 errors.","beginnerOptions":[{"id":"a5a","label":"Verify refreshed JWKS payload","summary":"Confirm both v1 and v2 keys are returned with max-age=60.","command":"curl -s https://auth.cloudmesh.io/.well-known/jwks.json"},{"id":"a5b","label":"Probe Mumbai profile endpoint","summary":"Confirm 200 OK responses on /v1/profile.","command":"curl -I https://api.cloudmesh.io/v1/profile"}]},{"id":"auth-5-rca","label":"Lock in 2-phase rotation policy & submit RCA","requiredCommandFamily":["kms-policy","statuspage resolve"],"unlockedHint":"Configure publish-before-sign policy and close the incident with RCA.","findingSummary":"Two-phase rotation policy enforced and incident closed.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Re-fetch the public key list to confirm both old and new keys are live across edge POPs.","Enforce two-phase key rotation (publish public key before signing) as a permanent guardrail.","Submit the incident RCA once 401 error rates return to baseline."],
         title: "Verify Edge Sync & RCA",
         subtitle:
@@ -2028,6 +2059,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-1": {
         id: "db-stage-1",
         stageIndex: 1,
+        subSteps: [{"id":"db-1-stat","label":"Inspect active PostgreSQL queries & CPU load","requiredCommandFamily":["pg_stat_activity","psql","top"],"unlockedHint":"Find which SQL queries are burning 99% CPU and blocking checkouts.","findingSummary":"37 slow Order History Filter SELECT queries (14s+) are stalling INSERTs.","beginnerOptions":[{"id":"d1a","label":"Inspect active Postgres queries","summary":"Query pg_stat_activity for long-running SQL statements and locks.","command":"pg_stat_activity"},{"id":"d1b","label":"Check cluster pod health","summary":"Inspect cart-checkout-api pod readiness and restarts.","command":"kubectl get pods"},{"id":"d1c","label":"Check host CPU load","summary":"View top CPU consumers across the host.","command":"top"}]},{"id":"db-1-act","label":"Profile the slow query or intervene on Postgres","requiredCommandFamily":["explain","rds-ctl","echo"],"unlockedHint":"Inspect the query execution plan before rebooting the database.","findingSummary":"Moved to capture EXPLAIN ANALYZE on the slow orders query.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect active database queries and durations before touching database instances.","Separate long-running read queries from blocked checkout write transactions.","Correlate the CPU spike timing with recently enabled feature flags."],
         sandboxType: "pool",
         title: "Triage DB CPU & Active Queries",
@@ -2165,6 +2197,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-2": {
         id: "db-stage-2",
         stageIndex: 2,
+        subSteps: [{"id":"db-2-explain","label":"Run EXPLAIN ANALYZE on the slow orders query","requiredCommandFamily":["explain","psql"],"unlockedHint":"Check whether Postgres is using an Index Scan or a Sequential Scan.","findingSummary":"Parallel Seq Scan on orders removing 4.8M rows due to missing composite index.","beginnerOptions":[{"id":"d2a","label":"Capture SQL execution plan","summary":"Run EXPLAIN ANALYZE on the customer_id + status filter query.","command":"EXPLAIN ANALYZE"},{"id":"d2b","label":"Re-check active database sessions","summary":"Inspect current query wait states in Postgres.","command":"pg_stat_activity"}]},{"id":"db-2-act","label":"Choose how to stop the Sequential Scan flood","requiredCommandFamily":["curl","flags","vacuum","echo"],"unlockedHint":"Stop the incoming unindexed queries before running table maintenance.","findingSummary":"Prepared to disable the filter flag and clear stuck query PIDs.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect the query planner execution plan to see how Postgres scans the orders table.","Compare rows returned against rows scanned to identify missing index coverage.","Avoid table-locking maintenance operations during live peak checkout traffic."],
         title: "Inspect Slow Query Execution Plan",
         subtitle:
@@ -2280,6 +2313,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-3": {
         id: "db-stage-3",
         stageIndex: 3,
+        subSteps: [{"id":"db-3-flag","label":"Inspect order_history_filter feature flag state","requiredCommandFamily":["curl","flags"],"unlockedHint":"Check the rollout percentage of the newly shipped filter flag.","findingSummary":"order_history_filter is enabled at 100% rollout (shipped 10m ago).","beginnerOptions":[{"id":"d3a","label":"Query feature flag service","summary":"Check rollout status of order_history_filter.","command":"curl -s http://flags.internal/v1/order_history_filter"},{"id":"d3b","label":"Check checkout API pods","summary":"Inspect active replica count for cart-checkout-api.","command":"kubectl get pods"}]},{"id":"db-3-act","label":"Clear DB CPU saturation to restore checkouts","requiredCommandFamily":["flags set","pg_terminate_backend","kubectl scale"],"unlockedHint":"Disable the unindexed query source and terminate stuck filter PIDs.","findingSummary":"Disabled flag and terminated stuck PIDs; DB CPU dropped to 21%.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Verify the rollout state of the recently enabled filter feature flag.","Stop new unindexed queries and terminate stuck read backends to free DB CPU.","Avoid scaling API pods while the database remains the primary bottleneck."],
         title: "Terminate Blocking Query & Roll Back Flag",
         subtitle:
@@ -2398,6 +2432,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-4": {
         id: "db-stage-4",
         stageIndex: 4,
+        subSteps: [{"id":"db-4-schema","label":"Inspect existing indexes on the orders table","requiredCommandFamily":["psql","\\d orders"],"unlockedHint":"Check which columns are currently indexed on public.orders.","findingSummary":"Only orders_pkey (id) exists; no composite index on (customer_id, status).","beginnerOptions":[{"id":"d4a","label":"Describe orders table indexes","summary":"Inspect table schema and existing btree indexes on orders.","command":"psql -c \"\\d orders\""},{"id":"d4b","label":"Check live Postgres CPU","summary":"Verify active query count before running DDL.","command":"pg_stat_activity"}]},{"id":"db-4-patch","label":"Author lock-free composite index migration & apply","requiredCommandFamily":["create index concurrently","create index"],"unlockedHint":"Complete the explain-back check, patch add_orders_index.sql with CONCURRENTLY, and apply.","findingSummary":"Composite index built lock-free; filter query dropped from 14.8s to 4ms.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect existing indexes on the orders table before authoring the migration.","Cover the filter columns with a composite index built without acquiring a write lock.","Validate lock duration and query plan improvement before applying."],
         sandboxType: "pool",
         explainBack: {
@@ -2536,6 +2571,7 @@ ON orders (customer_id);`,
       "db-stage-5": {
         id: "db-stage-5",
         stageIndex: 5,
+        subSteps: [{"id":"db-5-health","label":"Verify cart checkout latency & DB CPU","requiredCommandFamily":["curl"],"unlockedHint":"Probe the cart health endpoint to confirm fast Index Scans.","findingSummary":"Cart health returned 200 OK (checkout p99 172ms, filter query 4ms, DB CPU 19%).","beginnerOptions":[{"id":"d5a","label":"Probe cart checkout health","summary":"Verify checkout p99 latency and filter query timing.","command":"curl -s http://checkout-api:8080/health/cart"},{"id":"d5b","label":"Check active Postgres queries","summary":"Confirm zero blocked locks in pg_stat_activity.","command":"pg_stat_activity"}]},{"id":"db-5-rca","label":"Re-enable filter, add CI EXPLAIN check & submit RCA","requiredCommandFamily":["flags set","ci policy","statuspage resolve"],"unlockedHint":"Re-enable the indexed feature safely and add CI SQL plan checks.","findingSummary":"Feature re-enabled safely and RCA submitted.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Probe the cart checkout health endpoint to verify latency and DB CPU recovery.","Re-enable the feature safely and add automated SQL plan checks to CI.","Close the incident with a clear post-mortem summary."],
         title: "Verify Checkout Latency & Submit RCA",
         subtitle:
@@ -2805,6 +2841,7 @@ ON orders (customer_id);`,
       "k8s-stage-1": {
         id: "k8s-stage-1",
         stageIndex: 1,
+        subSteps: [{"id":"k8s-1-pods","label":"Inspect pod statuses & restart counts","requiredCommandFamily":["kubectl get","k get","kubectl top"],"unlockedHint":"Check which deployment is failing and how many times it restarted.","findingSummary":"photo-uploader pods are in CrashLoopBackOff with 11–14 restarts in 18m.","beginnerOptions":[{"id":"k1a","label":"List cluster pods & restart counts","summary":"Inspect READY status, CrashLoopBackOff state, and restarts.","command":"kubectl get pods"},{"id":"k1b","label":"Check host process load","summary":"Inspect CPU and memory load on the node.","command":"top"},{"id":"k1c","label":"Probe ingress HTTP status","summary":"Check 503 response headers from ingress.","command":"curl -I http://photo-uploader:8080/health"}]},{"id":"k8s-1-act","label":"Investigate container exit reason or adjust replicas","requiredCommandFamily":["kubectl describe","kubectl scale","echo"],"unlockedHint":"Inspect why containers terminate before scaling crashing replicas.","findingSummary":"Isolated CrashLoopBackOff and moved to inspect exit codes.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect pod statuses and restart counts to isolate which deployment is failing.","Avoid scaling crash-looping replicas before identifying why containers exit.","Confirm neighboring services are unaffected to bound the blast radius."],
         title: "Inspect Pod Restarts",
         subtitle:
@@ -2931,6 +2968,7 @@ ON orders (customer_id);`,
       "k8s-stage-2": {
         id: "k8s-stage-2",
         stageIndex: 2,
+        subSteps: [{"id":"k8s-2-describe","label":"Check container Last State & exit code","requiredCommandFamily":["kubectl describe","k describe"],"unlockedHint":"Inspect termination reason and configured memory limits.","findingSummary":"Last State: Terminated, Reason: OOMKilled, Exit Code: 137 at 512Mi limit.","beginnerOptions":[{"id":"k2a","label":"Describe crashing photo-uploader pod","summary":"Inspect memory limits, OOMKilled reason, and Exit Code 137.","command":"kubectl describe pod photo-uploader-6b9f"},{"id":"k2b","label":"Check container CPU/memory usage","summary":"View live pod memory utilization.","command":"kubectl top pods"}]},{"id":"k8s-2-act","label":"Trace the memory spike before changing limits","requiredCommandFamily":["git diff","git log","kubectl set","echo"],"unlockedHint":"Inspect recent commits to see why uploads suddenly exceeded 512Mi.","findingSummary":"Confirmed OOMKilled (Exit 137) and pivoted to recent code diff.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect container termination state, exit code, and configured memory limits.","Distinguish an application exception from an out-of-memory kill by the kernel.","Investigate the underlying allocation spike rather than masking it with larger limits."],
         sandboxType: "oom-buffer",
         title: "Check Container Exit Reason",
@@ -3048,6 +3086,7 @@ ON orders (customer_id);`,
       "k8s-stage-3": {
         id: "k8s-stage-3",
         stageIndex: 3,
+        subSteps: [{"id":"k8s-3-diff","label":"Inspect recent upload handler commit diff","requiredCommandFamily":["git diff","git log"],"unlockedHint":"Review commit 4e91a0b deployed 25 minutes ago (v1.9.3).","findingSummary":"v1.9.3 replaced streaming pipeline with full 25MB in-RAM arrayBuffer loading.","beginnerOptions":[{"id":"k3a","label":"Inspect latest code commit diff","summary":"Compare v1.9.2 vs v1.9.3 upload memory handling.","command":"git diff HEAD~1"},{"id":"k3b","label":"Re-check pod description","summary":"Verify configured 512Mi memory limit.","command":"kubectl describe pod photo-uploader-6b9f"}]},{"id":"k8s-3-act","label":"Check rollout history & prepare streaming rollback","requiredCommandFamily":["kubectl rollout","kubectl patch"],"unlockedHint":"Confirm the previous streaming revision before modifying pod specs.","findingSummary":"Verified revision 18 (v1.9.2) streaming build is available.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect the latest deployment diff to see how incoming upload payloads are handled in RAM.","Compare full-buffer loading against chunked streaming under concurrent uploads.","Preserve container memory limits so one service cannot starve the host node."],
         sandboxType: "oom-buffer",
         title: "Inspect Commit Loading Full File Buffers",
@@ -3164,6 +3203,7 @@ ON orders (customer_id);`,
       "k8s-stage-4": {
         id: "k8s-stage-4",
         stageIndex: 4,
+        subSteps: [{"id":"k8s-4-hist","label":"Confirm saved revision numbers for photo-uploader","requiredCommandFamily":["kubectl rollout history","rollout history","kubectl get"],"unlockedHint":"Verify revision 18 corresponds to streaming build v1.9.2.","findingSummary":"Revision 18 (v1.9.2) runs streaming uploads at ~96Mi RAM.","beginnerOptions":[{"id":"k4a","label":"Inspect deployment rollout history","summary":"List saved Kubernetes revisions for photo-uploader.","command":"kubectl rollout history deployment/photo-uploader"},{"id":"k4b","label":"Check current pod memory","summary":"Inspect live memory usage of crashing pods.","command":"kubectl top pods"}]},{"id":"k8s-4-patch","label":"Patch deployment manifest to streaming v1.9.2 & apply","requiredCommandFamily":["kubectl rollout undo","v1.9.2","streaming"],"unlockedHint":"Complete the explain-back check, patch photo-uploader-deploy.yaml, and apply.","findingSummary":"Rolled back to streaming v1.9.2; 3/3 pods Running at ~96Mi RAM.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Revert the uploader manifest to the streaming release while preserving safe RAM limits.","Confirm concurrent large uploads keep container memory well below 512Mi.","Validate the manifest before applying the rollout."],
         sandboxType: "oom-buffer",
         explainBack: {
@@ -3301,6 +3341,7 @@ memory_limit: 512Mi`,
       "k8s-stage-5": {
         id: "k8s-stage-5",
         stageIndex: 5,
+        subSteps: [{"id":"k8s-5-pods","label":"Verify pod stability & zero restarts under load","requiredCommandFamily":["kubectl get","k get","curl"],"unlockedHint":"Confirm 3/3 pods stay 1/1 Running with 0 restarts and low RAM.","findingSummary":"3/3 pods Running with 0 restarts and 94–98Mi / 512Mi RAM usage.","beginnerOptions":[{"id":"k5a","label":"Verify pod readiness & RAM usage","summary":"Confirm 3/3 pods Running with 0 restarts.","command":"kubectl get pods"},{"id":"k5b","label":"Check live container metrics","summary":"Inspect CPU and memory utilization across pods.","command":"kubectl top pods"}]},{"id":"k8s-5-rca","label":"Add upload size guardrail & submit RCA","requiredCommandFamily":["ingress config","statuspage resolve"],"unlockedHint":"Enforce 10MB max upload limit at ingress and close with RCA.","findingSummary":"Upload size guardrail active and incident closed.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Re-check pod readiness, restart counts, and live RAM utilization under upload traffic.","Enforce an upload payload size guardrail at the ingress layer.","Publish the incident RCA once all replicas remain stable."],
         title: "Verify Pod Stability & Submit RCA",
         subtitle:
@@ -3529,6 +3570,7 @@ memory_limit: 512Mi`,
       "dns-stage-1": {
         id: "dns-stage-1",
         stageIndex: 1,
+        subSteps: [{"id":"dns-1-queue","label":"Measure queue depth & retry amplification rate","requiredCommandFamily":["queue-cli stats","queue stats"],"unlockedHint":"Check backlog depth, outbound req/s, and partner error codes.","findingSummary":"482k messages queued; 94% of 18,400 req/s outbound traffic is instant retries.","beginnerOptions":[{"id":"w1a","label":"Inspect notification queue stats","summary":"Read queue depth, outbound rate, and delivery success rate.","command":"queue-cli stats"},{"id":"w1b","label":"Check TCP socket summary","summary":"Inspect active outbound connections on the host.","command":"ss -s"}]},{"id":"dns-1-pods","label":"Check notification worker CPU utilization","requiredCommandFamily":["kubectl get","k get","kubectl top","top"],"unlockedHint":"Verify whether worker pods are crashing or spinning at 99% CPU.","findingSummary":"All 3 notify-worker pods are Running at 98–99% CPU in tight retry loops.","beginnerOptions":[{"id":"w1c","label":"Inspect notify-worker pod CPU","summary":"Check pod readiness, restarts, and CPU utilization.","command":"kubectl get pods"},{"id":"w1d","label":"Check host load averages","summary":"View CPU load across running processes.","command":"top"}]},{"id":"dns-1-act","label":"Inspect worker retry config or adjust scale","requiredCommandFamily":["cat","kubectl scale","echo"],"unlockedHint":"Inspect queue retry configuration before scaling busy workers.","findingSummary":"Moved to inspect config/queue.yaml retry settings.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Measure queue depth, outbound retry ratio, and worker CPU utilization first.","Check whether downstream partner throttling (429) is amplified by our own workers.","Avoid scaling workers while retries are already saturating the partner gateway."],
         sandboxType: "backoff-jitter",
         title: "Triage Queue Depth & Worker CPU",
@@ -3666,6 +3708,7 @@ memory_limit: 512Mi`,
       "dns-stage-2": {
         id: "dns-stage-2",
         stageIndex: 2,
+        subSteps: [{"id":"dns-2-cfg","label":"Read retry settings in config/queue.yaml","requiredCommandFamily":["cat","grep"],"unlockedHint":"Inspect retry delay, backoff strategy, jitter, and DLQ config.","findingSummary":"config/queue.yaml sets retry_delay_ms: 0, backoff: none, max_retries: 50, dlq: false.","beginnerOptions":[{"id":"w2a","label":"Read config/queue.yaml","summary":"Inspect retry delay, backoff, jitter, and DLQ settings.","command":"cat config/queue.yaml"},{"id":"w2b","label":"Re-check queue depth stats","summary":"Verify current outbound retry volume.","command":"queue-cli stats"}]},{"id":"dns-2-act","label":"Prepare to halt the aggressive retry loop","requiredCommandFamily":["curl","queue-cli purge","echo"],"unlockedHint":"Check partner gateway pressure and pause retries without dropping OTPs.","findingSummary":"Confirmed zero-delay config bug and moved to pause retry-fast.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Inspect the worker queue configuration for retry delay, backoff, and dead-letter settings.","Identify why failed deliveries are immediately re-entering the outbound loop.","Preserve queued customer OTPs rather than purging live queue data."],
         sandboxType: "backoff-jitter",
         title: "Inspect Retry Worker Config",
@@ -3783,6 +3826,7 @@ memory_limit: 512Mi`,
       "dns-stage-3": {
         id: "dns-stage-3",
         stageIndex: 3,
+        subSteps: [{"id":"dns-3-gw","label":"Check downstream SMS partner gateway status","requiredCommandFamily":["curl"],"unlockedHint":"Inspect Retry-After and rate-limit headers from the partner.","findingSummary":"Partner returns 429 Too Many Requests with Retry-After: 10s.","beginnerOptions":[{"id":"w3a","label":"Probe SMS partner health headers","summary":"Check HTTP 429 and Retry-After headers from partner gateway.","command":"curl -I https://sms-gw.partner.io/health"},{"id":"w3b","label":"Check worker pod CPU","summary":"Verify worker pods are still pegged at 99% CPU.","command":"kubectl get pods"}]},{"id":"dns-3-act","label":"Pause aggressive retry consumer while preserving OTPs","requiredCommandFamily":["queue-cli consumer pause","echo"],"unlockedHint":"Suspend retry-fast consumption so fresh OTPs stop getting 429-blocked.","findingSummary":"Paused retry-fast; outbound rate dropped 94% and fresh OTPs recovered.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Confirm downstream gateway rate-limit headers before adjusting consumer groups.","Pause aggressive retry consumption so fresh OTP traffic can recover immediately.","Keep failed backlog messages parked safely until backoff settings are fixed."],
         title: "Pause Aggressive Retry Consumer",
         subtitle:
@@ -3901,6 +3945,7 @@ memory_limit: 512Mi`,
       "dns-stage-4": {
         id: "dns-stage-4",
         stageIndex: 4,
+        subSteps: [{"id":"dns-4-dlq","label":"Inspect paused backlog & DLQ readiness","requiredCommandFamily":["queue-cli dlq","dlq inspect","queue-cli stats"],"unlockedHint":"Check how many valid messages are paused and whether DLQ is ready.","findingSummary":"420k messages safely parked; ready for exponential backoff + jitter + DLQ.","beginnerOptions":[{"id":"w4a","label":"Inspect paused backlog & DLQ state","summary":"Check queued message TTL and DLQ readiness.","command":"queue-cli dlq inspect"},{"id":"w4b","label":"Re-read config/queue.yaml","summary":"Review current retry parameters before editing.","command":"cat config/queue.yaml"}]},{"id":"dns-4-patch","label":"Patch config/queue.yaml with backoff, jitter & DLQ","requiredCommandFamily":["queue-cli config set","retry_backoff_ms","exponential"],"unlockedHint":"Complete the explain-back check, patch config/queue.yaml, and apply.","findingSummary":"Enabled exponential backoff + jitter + DLQ; backlog drained with 0% 429s.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Configure exponential retry backoff with random jitter and cap maximum retry attempts.","Enable dead-letter queue isolation so permanently failing jobs cannot block fresh alerts.","Dry-run the updated queue config to verify 0% partner 429s before applying."],
         sandboxType: "backoff-jitter",
         explainBack: {
@@ -4042,6 +4087,7 @@ dlq_enabled: false`,
       "dns-stage-5": {
         id: "dns-stage-5",
         stageIndex: 5,
+        subSteps: [{"id":"dns-5-verify","label":"Verify delivery rate & queue drain metrics","requiredCommandFamily":["queue-cli stats","queue stats"],"unlockedHint":"Confirm queue depth returned to normal and delivery rate exceeds 99%.","findingSummary":"Queue depth 180, 99.4% delivery rate, partner latency 190ms (0% 429s).","beginnerOptions":[{"id":"w5a","label":"Verify queue delivery metrics","summary":"Confirm delivery success rate, queue depth, and partner latency.","command":"queue-cli stats --verify"},{"id":"w5b","label":"Probe SMS partner gateway","summary":"Confirm partner returns 200 OK.","command":"curl -I https://sms-gw.partner.io/health"}]},{"id":"dns-5-rca","label":"Enable partner circuit breaker & submit RCA","requiredCommandFamily":["queue-cli policy","statuspage resolve"],"unlockedHint":"Add an automated 429 circuit breaker guardrail and publish the RCA.","findingSummary":"Circuit breaker active and incident closed.","beginnerOptions":[],"isFinalAction":true}],
         runbookSuggestions: ["Verify queue depth is draining cleanly and delivery success rate exceeds 99%.","Enable automated partner circuit breaking so zero-delay retry storms cannot recur.","Submit the post-mortem RCA once partner latency returns to normal."],
         title: "Verify Delivery Rate & Submit RCA",
         subtitle:
@@ -4240,6 +4286,18 @@ dlq_enabled: false`,
 };
 
 export const SCENARIO_LIST: ScenarioDefinition[] = Object.values(SCENARIOS);
+
+export function matchesSubStepCommand(
+  rawInput: string,
+  subStep: SubStepDef
+): boolean {
+  const lower = rawInput.trim().toLowerCase();
+  if (!lower) return false;
+  return subStep.requiredCommandFamily.some((token) => {
+    const t = token.trim().toLowerCase();
+    return Boolean(t) && (lower === t || lower.startsWith(t) || lower.includes(t));
+  });
+}
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val * 10) / 10));

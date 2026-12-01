@@ -7,6 +7,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Loader2,
+  Lock,
   Play,
   Square,
   Volume2,
@@ -19,11 +20,13 @@ import {
   computeDeterministicScores,
   createInitialSession,
   executeTerminalCommand,
+  matchesSubStepCommand,
   type BranchChoice,
   type LanguageCode,
   type Severity,
   type SimulationMode,
   type SimulationSession,
+  type SubStepBeginnerOption,
 } from "@/data/scenarios";
 import {
   encodeReplayPayload,
@@ -47,7 +50,7 @@ import ConfigPatchEditor, {
 import TelemetryCurve from "@/components/TelemetryCurve";
 
 type PendingAction =
-  | { kind: "command"; rawInput: string; label: string }
+  | { kind: "command"; rawInput: string; label: string; usedMcq?: boolean }
   | { kind: "patch"; submission: PatchSubmission }
   | { kind: "choice"; choiceId: string; rawInput: string; label: string; usedMcq: boolean };
 
@@ -70,9 +73,9 @@ function hashSeed(input: string): number {
   return h >>> 0;
 }
 
-function shuffleChoices(choices: BranchChoice[], seedStr: string): BranchChoice[] {
-  if (choices.length <= 1) return choices;
-  const copy = [...choices];
+function shuffleItems<T>(items: T[], seedStr: string): T[] {
+  if (items.length <= 1) return items;
+  const copy = [...items];
   let s = hashSeed(seedStr) || 1;
   for (let i = copy.length - 1; i > 0; i--) {
     s = (s + 0x6d2b79f5) | 0;
@@ -127,6 +130,8 @@ export default function SimWorkspace() {
   const [showCommandHints, setShowCommandHints] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [resolutionMode, setResolutionMode] = useState<"engineer" | "mcq">("engineer");
+  const [completedSubStepIds, setCompletedSubStepIds] = useState<string[]>([]);
+  const [justUnlockedSubStepId, setJustUnlockedSubStepId] = useState<string | null>(null);
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
     return createInitialPredictionState(sc, sc.nodes[sc.startNodeId]);
@@ -156,12 +161,39 @@ export default function SimWorkspace() {
 
   const shuffledChoices = useMemo(
     () =>
-      shuffleChoices(
+      shuffleItems(
         currentNode.choices,
         `${scenario.id}:${currentNode.id}:${currentNode.stageIndex}`
       ),
     [scenario.id, currentNode.id, currentNode.stageIndex, currentNode.choices]
   );
+
+  const subSteps = currentNode.subSteps ?? [];
+  const activeSubStepIndex = subSteps.findIndex(
+    (st) => !completedSubStepIds.includes(st.id)
+  );
+  const activeSubStep =
+    activeSubStepIndex >= 0 ? subSteps[activeSubStepIndex] : undefined;
+
+  const activeBeginnerOptions = useMemo<SubStepBeginnerOption[]>(() => {
+    if (
+      activeSubStep &&
+      !activeSubStep.isFinalAction &&
+      activeSubStep.beginnerOptions.length > 0
+    ) {
+      return shuffleItems(
+        activeSubStep.beginnerOptions,
+        `${scenario.id}:${currentNode.id}:${activeSubStep.id}`
+      );
+    }
+    return shuffledChoices.map((choice) => ({
+      id: choice.id,
+      label: choice.label,
+      summary: choice.impactSummary,
+      command: choice.commandEquivalent,
+      choiceId: choice.id,
+    }));
+  }, [activeSubStep, scenario.id, currentNode.id, shuffledChoices]);
 
   // Auto-scroll terminal on new lines
   useEffect(() => {
@@ -308,31 +340,40 @@ export default function SimWorkspace() {
         return;
       }
 
-      // Alt+1 through Alt+4 selects mitigation option 1–4 when Beginner MCQ mode is active
+      // Alt+1 through Alt+4 selects the active sub-step's Beginner MCQ option
       if (
         e.altKey &&
         !e.ctrlKey &&
         !e.metaKey &&
         !isTerminal &&
-        !needsExplainBack &&
         resolutionMode === "mcq"
       ) {
         const digitMatch = e.code.match(/^Digit([1-4])$/);
         const rawDigit = digitMatch ? digitMatch[1] : e.key;
         if (["1", "2", "3", "4"].includes(rawDigit)) {
           const idx = Number(rawDigit) - 1;
-          const choice = shuffledChoices[idx];
-          if (choice) {
+          const opt = activeBeginnerOptions[idx];
+          const blockedByExplain = Boolean(opt?.choiceId && needsExplainBack);
+          if (opt && !blockedByExplain) {
             e.preventDefault();
             setLabStarted(true);
             setSelectedPrediction(null);
-            setPendingAction({
-              kind: "choice",
-              choiceId: choice.id,
-              rawInput: choice.commandEquivalent,
-              label: choice.label,
-              usedMcq: true,
-            });
+            if (opt.choiceId) {
+              setPendingAction({
+                kind: "choice",
+                choiceId: opt.choiceId,
+                rawInput: opt.command,
+                label: opt.label,
+                usedMcq: true,
+              });
+            } else {
+              setPendingAction({
+                kind: "command",
+                rawInput: opt.command,
+                label: opt.label,
+                usedMcq: true,
+              });
+            }
           }
         }
       }
@@ -347,7 +388,7 @@ export default function SimWorkspace() {
     pendingAction,
     selectedPrediction,
     showShortcutsModal,
-    shuffledChoices,
+    activeBeginnerOptions,
   ]);
 
   // Stop audio on unmount
@@ -372,13 +413,15 @@ export default function SimWorkspace() {
     });
   };
 
-  // Auto-announce new stage briefing if unmuted & reset hint/command-chip/explain-back state on step change
+  // Auto-announce new stage briefing if unmuted & reset step-scoped UI state on step change
   const prevNodeRef = useRef<string>(currentNode.id);
   useEffect(() => {
     if (prevNodeRef.current !== currentNode.id) {
       prevNodeRef.current = currentNode.id;
       setShowHint(false);
       setShowCommandHints(false);
+      setCompletedSubStepIds([]);
+      setJustUnlockedSubStepId(null);
       setPendingAction(null);
       setSelectedPrediction(null);
       setExplainAnswer("");
@@ -465,6 +508,29 @@ export default function SimWorkspace() {
     setCliInput("");
     setHistoryIdx(-1);
     inputRef.current?.blur();
+  };
+
+  const handleRequestBeginnerOption = (opt: SubStepBeginnerOption) => {
+    if (isTerminal) return;
+    if (opt.choiceId && needsExplainBack) return;
+    setLabStarted(true);
+    setSelectedPrediction(null);
+    if (opt.choiceId) {
+      setPendingAction({
+        kind: "choice",
+        choiceId: opt.choiceId,
+        rawInput: opt.command,
+        label: opt.label,
+        usedMcq: true,
+      });
+    } else {
+      setPendingAction({
+        kind: "command",
+        rawInput: opt.command,
+        label: opt.label,
+        usedMcq: true,
+      });
+    }
   };
 
   const handleRequestChoice = (choice: BranchChoice, usedMcq = true) => {
@@ -572,7 +638,9 @@ export default function SimWorkspace() {
           pendingAction.rawInput
         );
         let finalSession = triggeredChoiceId
-          ? applyDecision(nextSession, triggeredChoiceId)
+          ? applyDecision(nextSession, triggeredChoiceId, {
+              usedMcq: Boolean(pendingAction.usedMcq),
+            })
           : nextSession;
 
         // If scenario command table didn't recognize it, run state-aware CLI command-family parser
@@ -597,9 +665,50 @@ export default function SimWorkspace() {
           };
         }
 
+        // Progressive Sub-Step matching & auto-advance
+        let subStepNote = "";
+        let autoAdvanced = Boolean(triggeredChoiceId);
+        if (
+          !triggeredChoiceId &&
+          activeSubStep &&
+          matchesSubStepCommand(pendingAction.rawInput, activeSubStep)
+        ) {
+          if (activeSubStep.isFinalAction) {
+            if (!needsExplainBack) {
+              const optimal =
+                currentNode.choices.find((c) => c.isOptimal) ??
+                currentNode.choices[0];
+              if (optimal) {
+                finalSession = applyDecision(finalSession, optimal.id, {
+                  usedMcq: Boolean(pendingAction.usedMcq),
+                });
+                autoAdvanced = true;
+                subStepNote = `\n[SUB-STEP COMPLETE] ✓ ${activeSubStep.label} — Advancing to next step!`;
+              }
+            }
+          } else {
+            const nextSub = subSteps[activeSubStepIndex + 1];
+            setCompletedSubStepIds((prev) =>
+              prev.includes(activeSubStep.id) ? prev : [...prev, activeSubStep.id]
+            );
+            if (nextSub) {
+              setJustUnlockedSubStepId(nextSub.id);
+              setTimeout(() => {
+                setJustUnlockedSubStepId((cur) => (cur === nextSub.id ? null : cur));
+              }, 1600);
+              subStepNote = `\n[SUB-STEP COMPLETE] ✓ ${activeSubStep.label} → Unlocked: ${nextSub.label}`;
+            } else {
+              subStepNote = `\n[SUB-STEP COMPLETE] ✓ ${activeSubStep.label}`;
+            }
+          }
+        }
+
         setSession({
           ...finalSession,
-          metrics: triggeredChoiceId
+          usedMcqAssist: finalSession.usedMcqAssist || Boolean(pendingAction.usedMcq),
+          mcqStepsCount:
+            finalSession.mcqStepsCount + (pendingAction.usedMcq && !autoAdvanced ? 1 : 0),
+          metrics: autoAdvanced
             ? finalSession.metrics
             : {
                 ...finalSession.metrics,
@@ -613,7 +722,7 @@ export default function SimWorkspace() {
             {
               id: `pred-c-${Date.now()}`,
               type: evalResult.predictionMatched ? "success" : "system",
-              text: `${evalResult.terminalFeedback}\n${calibrationTag}`,
+              text: `${evalResult.terminalFeedback}\n${calibrationTag}${subStepNote}`,
               timestamp: ts,
             },
           ],
@@ -740,6 +849,8 @@ export default function SimWorkspace() {
     setShowHint(false);
     setShowCommandHints(false);
     setResolutionMode("engineer");
+    setCompletedSubStepIds([]);
+    setJustUnlockedSubStepId(null);
     setPendingAction(null);
     setSelectedPrediction(null);
     setLastEvalSummary(null);
@@ -1544,99 +1655,172 @@ export default function SimWorkspace() {
 
               {resolutionMode === "engineer" ? (
                 <div className="space-y-3">
-                  {/* Tactical Runbook Suggestions (no copy-paste CLI commands) */}
-                  <div className="space-y-1.5">
-                    <span className="block text-[11px] font-bold uppercase tracking-wide text-[#24112B]/50">
-                      Runbook Objectives
-                    </span>
-                    <ul className="space-y-1.5">
-                      {(
-                        currentNode.runbookSuggestions ?? [
-                          "Inspect live cluster telemetry in the terminal before mutating state.",
-                          "Target the saturated layer without triggering a cold-start spike.",
-                        ]
-                      ).map((tip) => (
-                        <li
-                          key={tip}
-                          className="rounded-2xl bg-[#F6F5F9] px-3 py-2 text-xs leading-5 text-[#24112B]/85 flex items-start gap-2"
-                        >
-                          <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#24112B]/40 shrink-0" />
-                          <span>{tip}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+                  {/* Progressive Command-Driven Sub-Steps */}
+                  {subSteps.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold uppercase tracking-wide text-[#24112B]/50">
+                          Progressive Runbook
+                        </span>
+                        <span className="font-mono text-[#24112B]/55">
+                          {completedSubStepIds.length}/{subSteps.length} done
+                        </span>
+                      </div>
 
-                  {currentNode.configPatch ? (
-                    <ConfigPatchEditor
-                      key={currentNode.id}
-                      patch={currentNode.configPatch}
-                      disabled={needsExplainBack || Boolean(pendingAction)}
-                      onRequestApply={handleRequestPatch}
-                    />
-                  ) : (
+                      <ol className="space-y-2">
+                        {subSteps.map((st, idx) => {
+                          const isDone = completedSubStepIds.includes(st.id);
+                          const isActive = idx === activeSubStepIndex;
+                          const isLocked = !isDone && !isActive;
+                          const isFreshlyUnlocked = justUnlockedSubStepId === st.id;
+
+                          if (isDone) {
+                            return (
+                              <li
+                                key={st.id}
+                                className="rounded-2xl border border-[#1F6E58]/20 bg-[#1F6E58]/8 px-3 py-2.5 transition-all"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#1F6E58] text-[11px] font-bold text-white">
+                                    ✓
+                                  </span>
+                                  <span className="text-xs font-bold text-[#1F6E58] line-through opacity-80">
+                                    {st.label}
+                                  </span>
+                                </div>
+                                <p className="mt-1 pl-7 text-[11px] leading-4 text-[#24112B]/75">
+                                  {st.findingSummary}
+                                </p>
+                              </li>
+                            );
+                          }
+
+                          if (isActive) {
+                            return (
+                              <li
+                                key={st.id}
+                                className={`rounded-2xl border-2 border-[#24112B] bg-[#F3EEFF]/60 px-3 py-2.5 transition-all ${
+                                  isFreshlyUnlocked ? "ring-4 ring-[#1F6E58]/25" : ""
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2">
+                                    <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#24112B] text-[10px] font-bold text-white">
+                                      ●
+                                    </span>
+                                    <span className="text-xs font-extrabold text-[#24112B]">
+                                      {st.label}
+                                    </span>
+                                  </div>
+                                  <span className="shrink-0 rounded-full bg-[#24112B] px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-white">
+                                    Active
+                                  </span>
+                                </div>
+                                <p className="mt-1 pl-7 text-[11px] leading-4 text-[#24112B]/70">
+                                  {st.unlockedHint}
+                                </p>
+                              </li>
+                            );
+                          }
+
+                          return (
+                            <li
+                              key={st.id}
+                              aria-disabled="true"
+                              className="rounded-2xl border border-[#24112B]/8 bg-[#F6F5F9]/70 px-3 py-2.5 opacity-60 transition-all"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#24112B]/10 text-[#24112B]/50">
+                                  <Lock className="h-3 w-3" />
+                                </span>
+                                <span className="text-xs font-semibold text-[#24112B]/50 blur-[3px] select-none">
+                                  {st.label}
+                                </span>
+                              </div>
+                              <p className="mt-1 pl-7 text-[10px] font-medium text-[#24112B]/50">
+                                Complete previous sub-step to unlock
+                              </p>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    </div>
+                  )}
+
+                  {/* Show live ConfigPatchEditor once final patch sub-step is unlocked (or if no diagnostic sub-steps remain) */}
+                  {currentNode.configPatch &&
+                    (!activeSubStep || activeSubStep.isFinalAction) && (
+                      <ConfigPatchEditor
+                        key={currentNode.id}
+                        patch={currentNode.configPatch}
+                        disabled={needsExplainBack || Boolean(pendingAction)}
+                        onRequestApply={handleRequestPatch}
+                      />
+                    )}
+
+                  {/* On non-patch steps, once final action sub-step is unlocked, allow CLI command OR explicit commit */}
+                  {!currentNode.configPatch &&
+                    activeSubStep?.isFinalAction &&
                     (() => {
-                      const stepClueCaptured =
-                        currentNode.availableCommands.some(
-                          (c) =>
-                            c.unlocksClue &&
-                            session.cluesDiscovered.some(
-                              (cl) => cl.id === c.unlocksClue!.id
-                            )
-                        ) || session.cluesDiscovered.length > session.decisions.length;
                       const optimalChoice =
                         currentNode.choices.find((c) => c.isOptimal) ??
                         currentNode.choices[0];
-
                       return (
                         <div className="rounded-2xl border border-[#24112B]/10 bg-[#F3EEFF]/50 px-3.5 py-3 space-y-2">
                           <p className="text-[11px] leading-4 text-[#24112B]/70">
-                            {stepClueCaptured
-                              ? "Evidence captured in terminal. Execute your remediation command in the CLI or commit your stage transition below."
-                              : "Use the CLI terminal to investigate and verify the bottleneck, or toggle Beginner MCQ (m) for guided options."}
+                            Diagnostics complete. Run your next CLI action in the terminal to auto-advance, or commit your findings below.
                           </p>
-                          {stepClueCaptured && optimalChoice && (
+                          {optimalChoice && (
                             <button
                               type="button"
                               disabled={needsExplainBack || Boolean(pendingAction)}
                               onClick={() => handleRequestChoice(optimalChoice, false)}
                               className="w-full inline-flex items-center justify-center gap-1.5 rounded-full bg-[#24112B] px-4 py-2 text-xs font-bold text-white hover:bg-[#3a1c45] disabled:opacity-40 transition"
                             >
-                              <span>Commit Findings &amp; Proceed</span>
+                              <span>Commit Findings &amp; Advance</span>
                               <ArrowRight className="h-3.5 w-3.5" />
                             </button>
                           )}
                         </div>
                       );
-                    })()
-                  )}
+                    })()}
                 </div>
               ) : (
                 <div className="space-y-2">
-                  <p className="text-[11px] text-[#24112B]/55">
-                    Select an action to queue into the Prediction Gate. Using MCQ assist reduces your Independence bonus.
-                  </p>
-                  {shuffledChoices.map((choice, i) => (
-                    <button
-                      key={choice.id}
-                      type="button"
-                      disabled={needsExplainBack || Boolean(pendingAction)}
-                      onClick={() => handleRequestChoice(choice, true)}
-                      className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] disabled:cursor-not-allowed transition flex items-start gap-3"
-                    >
-                      <kbd className="mt-0.5 shrink-0 rounded-lg border border-[#24112B]/15 bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#24112B] shadow-sm">
-                        Alt+{i + 1}
-                      </kbd>
-                      <span className="min-w-0 flex-1">
-                        <span className="block text-sm font-bold leading-5">
-                          {choice.label}
-                        </span>
-                        <span className="block text-xs leading-5 text-[#24112B]/65 mt-0.5">
-                          {choice.impactSummary}
-                        </span>
+                  {activeSubStep && (
+                    <div className="rounded-xl bg-[#F3EEFF] px-3 py-1.5 text-[11px] font-bold text-[#24112B] flex items-center justify-between gap-2">
+                      <span>
+                        Sub-Step {activeSubStepIndex + 1}/{subSteps.length}: {activeSubStep.label}
                       </span>
-                    </button>
-                  ))}
+                    </div>
+                  )}
+                  <p className="text-[11px] text-[#24112B]/55">
+                    Select an action for the active sub-step to queue into the Prediction Gate.
+                  </p>
+                  {activeBeginnerOptions.map((opt, i) => {
+                    const blocked = Boolean(opt.choiceId && needsExplainBack);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={blocked || Boolean(pendingAction)}
+                        onClick={() => handleRequestBeginnerOption(opt)}
+                        className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] disabled:cursor-not-allowed disabled:opacity-50 transition flex items-start gap-3"
+                      >
+                        <kbd className="mt-0.5 shrink-0 rounded-lg border border-[#24112B]/15 bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#24112B] shadow-sm">
+                          Alt+{i + 1}
+                        </kbd>
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-sm font-bold leading-5">
+                            {opt.label}
+                          </span>
+                          <span className="block text-xs leading-5 text-[#24112B]/65 mt-0.5">
+                            {opt.summary}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
