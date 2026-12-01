@@ -30,19 +30,33 @@ import {
   INTERVIEW_FORMATS,
 } from "@/data/realWorld";
 import IncidentPostmortem from "@/components/IncidentPostmortem";
-import RunHistoryAndLeaderboard from "@/components/RunHistoryAndLeaderboard";
-import { fetchIncidentRunById } from "@/lib/incidentRuns";
+import RunHistoryAndLeaderboard, {
+  type InitialHistoryData,
+} from "@/components/RunHistoryAndLeaderboard";
+import { getIncidentRunByIdAction } from "@/app/actions/reports";
 
 interface ReplayScorecardProps {
   reportId?: string;
+  initialReplay?: ReplayPayload | null;
+  initialNotFound?: boolean;
+  initialHistoryData?: InitialHistoryData;
 }
 
-export default function ReplayScorecard({ reportId }: ReplayScorecardProps) {
+export default function ReplayScorecard({
+  reportId,
+  initialReplay,
+  initialNotFound = false,
+  initialHistoryData,
+}: ReplayScorecardProps) {
   const searchParams = useSearchParams();
   const encodedData = searchParams.get("data");
 
-  const [replay, setReplay] = useState<ReplayPayload>(SAMPLE_REPLAY_PAYLOAD);
-  const [loadingReport, setLoadingReport] = useState(Boolean(reportId));
+  const [replay, setReplay] = useState<ReplayPayload>(
+    initialReplay ?? SAMPLE_REPLAY_PAYLOAD
+  );
+  const [loadingReport, setLoadingReport] = useState(
+    Boolean(reportId && !initialReplay && !initialNotFound)
+  );
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
   const [isDemoReplay, setIsDemoReplay] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -54,14 +68,20 @@ export default function ReplayScorecard({ reportId }: ReplayScorecardProps) {
 
     const load = async () => {
       if (reportId) {
-        setLoadingReport(true);
-        setNotFoundError(null);
-        const res = await fetchIncidentRunById(reportId);
-        if (cancelled) return;
-        if (res.replay) {
-          setReplay(res.replay);
+        if (initialReplay) {
+          setReplay(initialReplay);
           setIsDemoReplay(false);
           setLoadingReport(false);
+          setNotFoundError(null);
+          return;
+        }
+        // If server didn't find the row (e.g. offline/local fallback), check local cache or ?data=
+        const localMatch = loadReplayLocally(reportId);
+        if (localMatch) {
+          setReplay(localMatch);
+          setIsDemoReplay(false);
+          setLoadingReport(false);
+          setNotFoundError(null);
           return;
         }
         if (encodedData) {
@@ -70,8 +90,23 @@ export default function ReplayScorecard({ reportId }: ReplayScorecardProps) {
             setReplay(decoded);
             setIsDemoReplay(false);
             setLoadingReport(false);
+            setNotFoundError(null);
             return;
           }
+        }
+        if (initialNotFound) {
+          setNotFoundError("Could not find this lab report.");
+          setLoadingReport(false);
+          return;
+        }
+        setLoadingReport(true);
+        const res = await getIncidentRunByIdAction(reportId);
+        if (cancelled) return;
+        if (res.replay) {
+          setReplay(res.replay);
+          setIsDemoReplay(false);
+          setLoadingReport(false);
+          return;
         }
         setNotFoundError(res.error || "Could not find this lab report.");
         setLoadingReport(false);
@@ -101,7 +136,7 @@ export default function ReplayScorecard({ reportId }: ReplayScorecardProps) {
     return () => {
       cancelled = true;
     };
-  }, [reportId, encodedData]);
+  }, [reportId, encodedData, initialReplay, initialNotFound]);
 
   const shareableUrl = useMemo(() => {
     if (reportId) {
@@ -485,9 +520,10 @@ export default function ReplayScorecard({ reportId }: ReplayScorecardProps) {
         {/* Dynamic Telemetry-Backed SRE Incident Postmortem */}
         <IncidentPostmortem replay={replay} />
 
-        {/* My Lab Reports & Top 5 Global Leaderboard (Supabase) */}
+        {/* My Lab Reports & Top 5 Global Leaderboard (Server-Side Supabase) */}
         <RunHistoryAndLeaderboard
           currentReportId={reportId ?? replay.id}
+          initialData={initialHistoryData}
           onRunClaimed={(claimedHandle) =>
             setReplay((prev) => ({
               ...prev,

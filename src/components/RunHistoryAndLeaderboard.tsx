@@ -13,121 +13,113 @@ import {
   Trophy,
   User as UserIcon,
 } from "lucide-react";
-import type { User } from "@supabase/supabase-js";
-import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import type { AuthUserSummary, IncidentRunRow } from "@/lib/incidentRunTypes";
 import {
-  claimGuestIncidentRun,
-  fetchGlobalLeaderboard,
-  fetchMyLabReports,
-  type IncidentRunRow,
-} from "@/lib/incidentRuns";
+  signInAction,
+  signOutAction,
+  signUpAction,
+} from "@/app/actions/auth";
+import { getLeaderboardAndHistoryAction } from "@/app/actions/reports";
+
+export interface InitialHistoryData {
+  configured: boolean;
+  user: AuthUserSummary | null;
+  leaderboard: IncidentRunRow[];
+  myReports: IncidentRunRow[];
+  claimedHandle?: string;
+  error?: string;
+}
 
 interface RunHistoryAndLeaderboardProps {
   currentReportId?: string;
+  initialData?: InitialHistoryData;
   onRunClaimed?: (claimedHandle: string) => void;
 }
 
 export default function RunHistoryAndLeaderboard({
   currentReportId,
+  initialData,
   onRunClaimed,
 }: RunHistoryAndLeaderboardProps) {
   const [activeTab, setActiveTab] = useState<"leaderboard" | "my-reports">(
     "leaderboard"
   );
-  const [user, setUser] = useState<User | null>(null);
-  const [leaderboard, setLeaderboard] = useState<IncidentRunRow[]>([]);
-  const [myReports, setMyReports] = useState<IncidentRunRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [claimedToast, setClaimedToast] = useState<string | null>(null);
+  const [configured, setConfigured] = useState<boolean>(
+    initialData?.configured ?? true
+  );
+  const [user, setUser] = useState<AuthUserSummary | null>(
+    initialData?.user ?? null
+  );
+  const [leaderboard, setLeaderboard] = useState<IncidentRunRow[]>(
+    initialData?.leaderboard ?? []
+  );
+  const [myReports, setMyReports] = useState<IncidentRunRow[]>(
+    initialData?.myReports ?? []
+  );
+  const [loading, setLoading] = useState(!initialData);
+  const [errorMsg, setErrorMsg] = useState<string | null>(
+    initialData?.error ?? null
+  );
+  const [claimedToast, setClaimedToast] = useState<string | null>(
+    initialData?.claimedHandle
+      ? `Guest run claimed and saved to ${initialData.user?.email ?? "your account"}!`
+      : null
+  );
 
-  // Compact auth state for testing / signing in to view My Lab Reports
+  // Compact inline auth form inside My Lab Reports tab when logged out
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
-  const configured = isSupabaseConfigured();
-
-  const loadData = async (activeUser: User | null) => {
+  const loadData = async () => {
     setLoading(true);
     setErrorMsg(null);
-
-    // Bonus fallback: if signed in while viewing an unclaimed guest report, bind it to this account
-    if (activeUser && currentReportId) {
-      const claimRes = await claimGuestIncidentRun(currentReportId);
-      if (claimRes.claimed) {
-        setClaimedToast(
-          `Guest run claimed and saved to ${activeUser.email ?? "your account"}!`
-        );
-        if (claimRes.handle) {
-          onRunClaimed?.(claimRes.handle);
-        }
-      }
+    const res = await getLeaderboardAndHistoryAction(currentReportId);
+    setConfigured(res.configured);
+    setUser(res.user);
+    setLeaderboard(res.leaderboard);
+    setMyReports(res.myReports);
+    if (res.claimedHandle) {
+      setClaimedToast(
+        `Guest run claimed and saved to ${res.user?.email ?? "your account"}!`
+      );
+      onRunClaimed?.(res.claimedHandle);
     }
-
-    const [lbRes, myRes] = await Promise.all([
-      fetchGlobalLeaderboard(5),
-      activeUser ? fetchMyLabReports(activeUser.id, 25) : Promise.resolve({ rows: [] }),
-    ]);
-    setLeaderboard(lbRes.rows);
-    setMyReports(myRes.rows);
-    if (lbRes.error) setErrorMsg(lbRes.error);
+    if (res.error) setErrorMsg(res.error);
     setLoading(false);
   };
 
   useEffect(() => {
-    const supabase = getSupabaseClient();
-    if (!supabase) {
-      setLoading(false);
+    if (initialData) {
+      if (initialData.claimedHandle) {
+        onRunClaimed?.(initialData.claimedHandle);
+      }
       return;
     }
-
-    let mounted = true;
-    void supabase.auth.getUser().then(({ data }) => {
-      if (!mounted) return;
-      const u = data.user ?? null;
-      setUser(u);
-      void loadData(u);
-    });
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      const nextUser = session?.user ?? null;
-      setUser(nextUser);
-      void loadData(nextUser);
-    });
-
-    return () => {
-      mounted = false;
-      sub.subscription.unsubscribe();
-    };
-  }, []);
+    void loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentReportId]);
 
   const handleAuthSubmit = async (mode: "signin" | "signup") => {
-    const supabase = getSupabaseClient();
-    if (!supabase || !authEmail.trim() || !authPassword.trim()) return;
+    if (!authEmail.trim() || !authPassword.trim()) return;
     setAuthBusy(true);
     setAuthNotice(null);
     try {
       const res =
         mode === "signup"
-          ? await supabase.auth.signUp({
-              email: authEmail.trim(),
-              password: authPassword,
-            })
-          : await supabase.auth.signInWithPassword({
-              email: authEmail.trim(),
-              password: authPassword,
-            });
+          ? await signUpAction({ email: authEmail.trim(), password: authPassword })
+          : await signInAction({ email: authEmail.trim(), password: authPassword });
       if (res.error) {
-        setAuthNotice(res.error.message);
+        setAuthNotice(res.error);
       } else {
         setAuthNotice(
-          mode === "signup"
-            ? "Account created! Check your email if confirmation is enabled."
+          mode === "signup" && !res.user
+            ? "Account created! Check your inbox if confirmation is enabled."
             : "Signed in! Loading your lab reports..."
         );
         setAuthPassword("");
+        await loadData();
       }
     } finally {
       setAuthBusy(false);
@@ -135,11 +127,11 @@ export default function RunHistoryAndLeaderboard({
   };
 
   const handleSignOut = async () => {
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-    await supabase.auth.signOut();
+    await signOutAction();
+    setUser(null);
     setMyReports([]);
     setAuthNotice(null);
+    await loadData();
   };
 
   const rows = activeTab === "leaderboard" ? leaderboard : myReports;
@@ -200,11 +192,11 @@ export default function RunHistoryAndLeaderboard({
             <div className="flex items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[#1F6E58]/10 px-3 py-1 font-mono text-[11px] font-semibold text-[#1F6E58]">
                 <UserIcon className="h-3 w-3" />
-                {user.email}
+                {user.email ?? user.handle}
               </span>
               <button
                 type="button"
-                onClick={handleSignOut}
+                onClick={() => void handleSignOut()}
                 className="inline-flex items-center gap-1 rounded-full bg-[#F3EEFF] px-2.5 py-1 text-[11px] font-semibold text-[#24112B]/75 hover:bg-[#E8DFFF] transition"
               >
                 <LogOut className="h-3 w-3" />
@@ -213,13 +205,15 @@ export default function RunHistoryAndLeaderboard({
             </div>
           ) : (
             <span className="font-mono text-[11px] text-[#24112B]/55">
-              {configured ? "Not signed in (runs save as Anonymous SRE)" : "Supabase env vars not configured"}
+              {configured
+                ? "Not signed in (runs save as Anonymous SRE)"
+                : "Cloud persistence unavailable"}
             </span>
           )}
           {configured && (
             <button
               type="button"
-              onClick={() => void loadData(user)}
+              onClick={() => void loadData()}
               disabled={loading}
               className="inline-flex items-center gap-1 rounded-full border border-[#24112B]/15 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#24112B]/75 hover:text-[#24112B] transition disabled:opacity-50"
             >
@@ -241,11 +235,8 @@ export default function RunHistoryAndLeaderboard({
       )}
 
       {!configured ? (
-        <div className="rounded-2xl border border-amber-300/60 bg-amber-50 p-4 text-xs text-amber-900">
-          Add <code>NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
-          <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> to <code>.env.local</code> to
-          enable persistent <code>incident_runs</code> reports, personal history, and
-          the global leaderboard.
+        <div className="rounded-2xl border border-[#24112B]/10 bg-[#F6F5F9] p-4 text-xs text-[#24112B]/70">
+          Cloud leaderboard and account history are currently unavailable on this server instance.
         </div>
       ) : activeTab === "my-reports" && !user ? (
         <div className="rounded-2xl border border-[#24112B]/10 bg-[#F6F5F9] p-5 space-y-3">
@@ -254,7 +245,7 @@ export default function RunHistoryAndLeaderboard({
               Sign in to view your personal lab reports
             </h3>
             <p className="text-xs text-[#24112B]/65 mt-0.5">
-              Runs completed while signed in are bound to your Supabase Auth user ID and listed here in reverse chronological order.
+              Signing in here will also claim this guest report and bind it to your account.
             </p>
           </div>
           <div className="grid sm:grid-cols-3 gap-2">
@@ -299,11 +290,11 @@ export default function RunHistoryAndLeaderboard({
       ) : loading ? (
         <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#24112B]/60">
           <Loader2 className="h-4 w-4 animate-spin text-[#1E6DB3]" />
-          <span>Querying Supabase incident_runs...</span>
+          <span>Loading incident reports...</span>
         </div>
       ) : errorMsg && rows.length === 0 ? (
         <div className="rounded-2xl border border-[#FF5A36]/25 bg-[#FF5A36]/8 p-4 text-xs text-[#C2381B]">
-          Could not query <code>incident_runs</code>: {errorMsg}
+          Could not load reports: {errorMsg}
         </div>
       ) : rows.length === 0 ? (
         <div className="rounded-2xl border border-[#24112B]/10 bg-[#F6F5F9] p-6 text-center text-xs text-[#24112B]/60">
@@ -335,9 +326,7 @@ export default function RunHistoryAndLeaderboard({
                   <tr
                     key={row.id}
                     className={`transition-colors ${
-                      isCurrent
-                        ? "bg-[#F3EEFF]/75"
-                        : "hover:bg-[#F6F5F9]"
+                      isCurrent ? "bg-[#F3EEFF]/75" : "hover:bg-[#F6F5F9]"
                     }`}
                   >
                     <td className="py-2.5 px-3 font-mono font-bold text-[#24112B]/75 whitespace-nowrap">

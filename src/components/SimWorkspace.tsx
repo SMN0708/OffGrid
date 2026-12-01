@@ -35,7 +35,7 @@ import {
   type PostmortemCoaching,
   type ReplayPayload,
 } from "@/lib/replay";
-import { saveIncidentRun } from "@/lib/incidentRuns";
+import { saveIncidentRunAction } from "@/app/actions/reports";
 import {
   classifyStateDeltaType,
   type TerminalExecuteResponse,
@@ -1671,29 +1671,30 @@ export default function SimWorkspace() {
         },
       };
 
-      const saveRes = await saveIncidentRun({
+      const saveRes = await saveIncidentRunAction({
         payload,
         finalP95Ms: predState.p95Latency,
         calibrationPoints: predState.calibrationPoints,
       });
 
+      const syncedPayload: ReplayPayload = {
+        ...payload,
+        id: saveRes.id,
+        candidateName: saveRes.handleUsed,
+      };
+      saveReplayLocally(syncedPayload);
+
       if (saveRes.savedToSupabase) {
         router.push(`/report/${saveRes.id}`);
       } else {
-        const finalPayload: ReplayPayload = {
-          ...payload,
-          id: saveRes.id,
-          candidateName: saveRes.handleUsed,
-        };
-        saveReplayLocally(finalPayload);
         const urlPayload: ReplayPayload =
           timelineEvents.length > 14 || trajectoryHistory.length > 14
             ? {
-                ...finalPayload,
+                ...syncedPayload,
                 timeline: timelineEvents.slice(-14),
                 trajectoryHistory: trajectoryHistory.slice(-14),
               }
-            : finalPayload;
+            : syncedPayload;
         const encoded = encodeReplayPayload(urlPayload);
         router.push(`/report/${saveRes.id}?data=${encoded}`);
       }

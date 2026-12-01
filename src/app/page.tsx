@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Compass, Flame, ShieldCheck, Sparkles, Trophy } from "lucide-react";
-import type { User } from "@supabase/supabase-js";
 import {
   getScenariosForMode,
   GUIDED_SCENARIOS,
@@ -13,7 +12,8 @@ import {
   type SimulationMode,
 } from "@/data/scenarios";
 import { CASE_STUDIES } from "@/data/realWorld";
-import { getSupabaseClient } from "@/lib/supabase";
+import type { AuthUserSummary } from "@/lib/incidentRunTypes";
+import { getCurrentUserAction } from "@/app/actions/auth";
 import AuthButton, { AuthModal } from "@/components/AuthButton";
 
 const MODES: {
@@ -61,37 +61,27 @@ export default function LandingPage() {
   );
   const [language, setLanguage] = useState<LanguageCode>("en");
   const [candidateName, setCandidateName] = useState<string>("");
-  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  useEffect(() => {
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-
-    let mounted = true;
-    const syncUser = (u: User | null) => {
-      if (!mounted) return;
-      setAuthUser(u);
-      if (u) {
-        const defaultName =
-          (typeof u.user_metadata?.full_name === "string" &&
-            u.user_metadata.full_name.trim()) ||
-          u.email?.split("@")[0] ||
-          "";
-        if (defaultName) {
-          setCandidateName((prev) => (prev.trim() ? prev : defaultName));
-        }
+  const syncAuthUser = (u: AuthUserSummary | null) => {
+    setAuthUser(u);
+    if (u) {
+      const defaultName = u.fullName || u.handle || "";
+      if (defaultName && defaultName !== "Anonymous SRE") {
+        setCandidateName((prev) => (prev.trim() ? prev : defaultName));
       }
-    };
+    }
+  };
 
-    void supabase.auth.getUser().then(({ data }) => syncUser(data.user ?? null));
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      syncUser(session?.user ?? null);
+  useEffect(() => {
+    let mounted = true;
+    void getCurrentUserAction().then(({ user }) => {
+      if (!mounted) return;
+      syncAuthUser(user);
     });
-
     return () => {
       mounted = false;
-      sub.subscription.unsubscribe();
     };
   }, []);
 
@@ -142,7 +132,7 @@ export default function LandingPage() {
           <AuthButton
             user={authUser}
             onOpenModal={() => setAuthModalOpen(true)}
-            onAuthChange={(u) => setAuthUser(u)}
+            onAuthChange={syncAuthUser}
           />
         </div>
       </header>
@@ -150,7 +140,7 @@ export default function LandingPage() {
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
-        onSuccess={(u) => setAuthUser(u)}
+        onSuccess={syncAuthUser}
       />
 
       <main className="flex-1 mx-auto max-w-6xl w-full px-4 sm:px-6 pb-16 space-y-16">

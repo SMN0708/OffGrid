@@ -13,13 +13,18 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import type { User } from "@supabase/supabase-js";
-import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import type { AuthUserSummary } from "@/lib/incidentRunTypes";
+import {
+  getCurrentUserAction,
+  signInAction,
+  signOutAction,
+  signUpAction,
+} from "@/app/actions/auth";
 
 interface AuthModalProps {
   open: boolean;
   onClose: () => void;
-  onSuccess?: (user: User) => void;
+  onSuccess?: (user: AuthUserSummary) => void;
 }
 
 export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
@@ -42,17 +47,8 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 
   if (!open) return null;
 
-  const configured = isSupabaseConfigured();
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const supabase = getSupabaseClient();
-    if (!supabase) {
-      setErrorMsg(
-        "Supabase is not configured. Check NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in .env.local."
-      );
-      return;
-    }
     if (!email.trim() || !password.trim()) {
       setErrorMsg("Enter both email and password.");
       return;
@@ -64,38 +60,36 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 
     try {
       if (mode === "signup") {
-        const { data, error } = await supabase.auth.signUp({
+        const res = await signUpAction({
           email: email.trim(),
           password,
-          options: displayName.trim()
-            ? { data: { full_name: displayName.trim() } }
-            : undefined,
+          displayName: displayName.trim() || undefined,
         });
-        if (error) {
-          setErrorMsg(error.message);
+        if (res.error) {
+          setErrorMsg(res.error);
           return;
         }
-        if (data.user && data.session) {
+        if (res.user) {
           setSuccessMsg("Account created & signed in!");
-          onSuccess?.(data.user);
+          onSuccess?.(res.user);
           setTimeout(() => onClose(), 650);
         } else {
           setSuccessMsg(
-            "Account created! Check your inbox if email confirmation is enabled, or sign in."
+            "Account created! Check your inbox if email confirmation is enabled, then sign in."
           );
         }
       } else {
-        const { data, error } = await supabase.auth.signInWithPassword({
+        const res = await signInAction({
           email: email.trim(),
           password,
         });
-        if (error) {
-          setErrorMsg(error.message);
+        if (res.error) {
+          setErrorMsg(res.error);
           return;
         }
-        if (data.user) {
+        if (res.user) {
           setSuccessMsg("Signed in! Your lab reports will save automatically.");
-          onSuccess?.(data.user);
+          onSuccess?.(res.user);
           setTimeout(() => onClose(), 550);
         }
       }
@@ -181,13 +175,6 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {!configured && (
-            <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-              Add <code>NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
-              <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> in <code>.env.local</code>.
-            </div>
-          )}
-
           {mode === "signup" && (
             <div>
               <label
@@ -296,9 +283,9 @@ export function AuthModal({ open, onClose, onSuccess }: AuthModalProps) {
 }
 
 interface AuthButtonProps {
-  user?: User | null;
+  user?: AuthUserSummary | null;
   onOpenModal?: () => void;
-  onAuthChange?: (user: User | null) => void;
+  onAuthChange?: (user: AuthUserSummary | null) => void;
 }
 
 export default function AuthButton({
@@ -306,7 +293,7 @@ export default function AuthButton({
   onOpenModal,
   onAuthChange,
 }: AuthButtonProps) {
-  const [internalUser, setInternalUser] = useState<User | null>(null);
+  const [internalUser, setInternalUser] = useState<AuthUserSummary | null>(null);
   const [internalModalOpen, setInternalModalOpen] = useState(false);
 
   const isControlled = controlledUser !== undefined;
@@ -314,43 +301,25 @@ export default function AuthButton({
 
   useEffect(() => {
     if (isControlled) return;
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-
     let mounted = true;
-    void supabase.auth.getUser().then(({ data }) => {
+    void getCurrentUserAction().then(({ user }) => {
       if (!mounted) return;
-      const u = data.user ?? null;
-      setInternalUser(u);
-      onAuthChange?.(u);
+      setInternalUser(user);
+      onAuthChange?.(user);
     });
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      const nextUser = session?.user ?? null;
-      setInternalUser(nextUser);
-      onAuthChange?.(nextUser);
-    });
-
     return () => {
       mounted = false;
-      sub.subscription.unsubscribe();
     };
   }, [isControlled, onAuthChange]);
 
   const handleSignOut = async () => {
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-    await supabase.auth.signOut();
+    await signOutAction();
     if (!isControlled) setInternalUser(null);
     onAuthChange?.(null);
   };
 
   if (activeUser) {
-    const label =
-      (typeof activeUser.user_metadata?.full_name === "string" &&
-        activeUser.user_metadata.full_name.trim()) ||
-      activeUser.email?.split("@")[0] ||
-      "Signed in";
+    const label = activeUser.fullName || activeUser.handle || "Signed in";
 
     return (
       <div className="inline-flex items-center gap-2">

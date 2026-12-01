@@ -1,5 +1,7 @@
 # OffGrid
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Launch_OffGrid-00C853?style=for-the-badge&logo=vercel&logoColor=white)](https://off-grid-pied.vercel.app/)
+
 Interactive incident simulator and visual debugging sandbox for learning how real backend systems fail—and how to fix them safely.
 
 ---
@@ -59,10 +61,10 @@ Beginners learning terminals and backend systems often guess commands blindly wi
    npm install
    ```
 
-3. **Configure environment variables** — create `.env.local` in the project root:
+3. **Configure environment variables** — create `.env.local` in the project root (server-only, never exposed to browser JS):
    ```env
-   NEXT_PUBLIC_SUPABASE_URL=your_supabase_project_url
-   NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
+   SUPABASE_URL=your_supabase_project_url
+   SUPABASE_ANON_KEY=your_supabase_anon_key
    ```
 
 4. **Start the development server**

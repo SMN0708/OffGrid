@@ -1,5 +1,9 @@
 import { Suspense } from "react";
 import ReplayScorecard from "@/components/ReplayScorecard";
+import {
+  getIncidentRunByIdAction,
+  getLeaderboardAndHistoryAction,
+} from "@/app/actions/reports";
 
 interface ReportPageProps {
   params: Promise<{ id: string }>;
@@ -7,6 +11,11 @@ interface ReportPageProps {
 
 export default async function ReportPage({ params }: ReportPageProps) {
   const { id } = await params;
+
+  const [reportRes, historyRes] = await Promise.all([
+    getIncidentRunByIdAction(id),
+    getLeaderboardAndHistoryAction(id),
+  ]);
 
   return (
     <Suspense
@@ -16,7 +25,12 @@ export default async function ReportPage({ params }: ReportPageProps) {
         </div>
       }
     >
-      <ReplayScorecard reportId={id} />
+      <ReplayScorecard
+        reportId={id}
+        initialReplay={reportRes.replay}
+        initialNotFound={!reportRes.replay}
+        initialHistoryData={historyRes}
+      />
     </Suspense>
   );
 }
