@@ -41,6 +41,7 @@ import {
   type TrajectoryNode,
 } from "@/lib/trajectory";
 import TrajectoryNodeGraph from "@/components/TrajectoryNodeGraph";
+import TerminalCodeBlockView from "@/components/TerminalCodeBlockView";
 import { computeRunScore, type RunTelemetry } from "@/lib/scoring";
 import { voiceController, type VoiceProviderState } from "@/lib/voiceClient";
 import {
@@ -48,12 +49,20 @@ import {
   createInitialPredictionState,
   evaluateAction,
   formatDynamicCliOutput,
+  GENERAL_SHELL_CHOICE_ID,
   getPredictionChoices,
+  isGeneralUtilityCommand,
   validateCliCommand,
   validateCommandTargetAndFlags,
   type PredictionChoice,
   type PredictionEngineState,
+  type TopologyNodeKey,
 } from "@/lib/predictionEngine";
+import {
+  getNodeSourceCommand,
+  mapLogToTopologyNode,
+  predictCommandBlastRadius,
+} from "@/lib/blastRadius";
 import ConfigPatchEditor, {
   type PatchSubmission,
 } from "@/components/ConfigPatchEditor";
@@ -124,6 +133,7 @@ export default function SimWorkspace() {
   const [showHint, setShowHint] = useState(false);
 
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
+  const [hoveredLogNode, setHoveredLogNode] = useState<TopologyNodeKey | null>(null);
   const [plainOn, setPlainOn] = useState(initialMode === "guided");
   const [conceptsOpen, setConceptsOpen] = useState(initialMode === "guided");
   const [labStarted, setLabStarted] = useState(initialMode !== "guided");
@@ -153,6 +163,10 @@ export default function SimWorkspace() {
   const [timelineEvents, setTimelineEvents] = useState<IncidentTimelineEvent[]>([]);
   const [trajectoryHistory, setTrajectoryHistory] = useState<TrajectoryNode[]>([]);
   const [executingStep, setExecutingStep] = useState(false);
+  const [sandboxSessionId, setSandboxSessionId] = useState<string>(
+    () => `og-${Math.random().toString(36).slice(2, 10)}`
+  );
+  const [sandboxCwd, setSandboxCwd] = useState<string>("/workspace");
   const [submittedRootCause, setSubmittedRootCause] = useState<string>("");
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
@@ -351,10 +365,10 @@ export default function SimWorkspace() {
         return;
       }
 
-      // Prediction Gate shortcuts: 1/2/3 select dynamic hypothesis, Enter locks & executes
+      // Prediction Gate shortcuts: 1/2/3/4 select dynamic hypothesis, Enter locks & executes
       if (pendingAction && activePredictionSet && !isTerminal) {
         if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (e.key === "1" || e.key === "2" || e.key === "3") {
+          if (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4") {
             const pick = activePredictionSet.choices[Number(e.key) - 1];
             if (pick) {
               e.preventDefault();
@@ -550,8 +564,9 @@ export default function SimWorkspace() {
       return;
     }
 
-    // Utility commands run immediately without triggering the Prediction Gate
-    if (lower === "clear" || lower === "help" || lower === "?" || lower === "status" || lower === "ls") {
+    // Instant screen clear only; all other commands (including mkdir/cd/ls/pwd/ipconfig/touch/cat/echo/help)
+    // open the Prediction Gate with the 4th neutral option auto-selected for general workspace utilities
+    if (lower === "clear") {
       const { session: nextSession } = executeTerminalCommand(session, trimmed);
       setSession(nextSession);
       setCliInput("");
@@ -560,8 +575,8 @@ export default function SimWorkspace() {
       return;
     }
 
-    // Pause at Prediction Gate before running any valid diagnostic, patch, or destructive CLI command
-    setSelectedPrediction(null);
+    const shouldAutoSelectNeutral = isGeneralUtilityCommand(trimmed);
+    setSelectedPrediction(shouldAutoSelectNeutral ? GENERAL_SHELL_CHOICE_ID : null);
     setPendingAction({
       kind: "command",
       rawInput: trimmed,
@@ -570,6 +585,227 @@ export default function SimWorkspace() {
     setCliInput("");
     setHistoryIdx(-1);
     inputRef.current?.blur();
+  };
+
+  const runDirectSandboxCommand = async (cmdText: string) => {
+    const ts = new Date().toTimeString().slice(0, 8);
+    try {
+      const res = await fetch("/api/terminal/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: sandboxSessionId,
+          scenarioId: scenario.id,
+          scenarioCode: scenario.code,
+          scenarioTitle: scenario.title,
+          incidentContext: `${currentNode.title}: ${currentNode.subtitle}`,
+          bottleneckNode: predState.bottleneckNode,
+          trajectoryHistory,
+          p95_ms: predState.p95Latency,
+          error_rate_pct: predState.errorRate,
+          active_connections: predState.activeConnections,
+          cli_command: cmdText,
+          user_hypothesis: "",
+        }),
+      });
+      const data = (await res.json()) as TerminalExecuteResponse;
+      if (data.cwd) setSandboxCwd(data.cwd);
+
+      setSession((prev) => ({
+        ...prev,
+        commandsRun: [...prev.commandsRun, cmdText],
+        terminalLines: [
+          ...prev.terminalLines,
+          {
+            id: `in-sb-${Date.now()}`,
+            type: "input",
+            text: `${sandboxCwd} $ ${cmdText}`,
+            timestamp: ts,
+          },
+          ...(data.stdout || data.codeBlock
+            ? [
+                {
+                  id: `out-sb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  type: data.invalid_target ? ("error" as const) : ("output" as const),
+                  text: data.codeBlock && !data.invalid_target ? "" : data.stdout || "",
+                  codeBlock: data.codeBlock,
+                  timestamp: ts,
+                },
+              ]
+            : []),
+        ],
+      }));
+    } catch {
+      setSession((prev) => ({
+        ...prev,
+        terminalLines: [
+          ...prev.terminalLines,
+          {
+            id: `err-sb-${Date.now()}`,
+            type: "error",
+            text: `bash: failed to execute '${cmdText}' in sandbox`,
+            timestamp: ts,
+          },
+        ],
+      }));
+    } finally {
+      inputRef.current?.focus();
+    }
+  };
+
+  const handleSaveInlineCode = async (
+    filePath: string,
+    newContent: string,
+    runBenchmarkAfter: boolean
+  ) => {
+    const ts = new Date().toTimeString().slice(0, 8);
+    const saveRes = await fetch("/api/terminal/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: sandboxSessionId,
+        scenarioId: scenario.id,
+        scenarioCode: scenario.code,
+        scenarioTitle: scenario.title,
+        incidentContext: `${currentNode.title}: ${currentNode.subtitle}`,
+        bottleneckNode: predState.bottleneckNode,
+        trajectoryHistory,
+        p95_ms: predState.p95Latency,
+        error_rate_pct: predState.errorRate,
+        active_connections: predState.activeConnections,
+        cli_command: `save ${filePath}`,
+        user_hypothesis: "",
+        writeFile: { filePath, content: newContent },
+      }),
+    });
+    const savedData = (await saveRes.json()) as TerminalExecuteResponse;
+    if (savedData.cwd) setSandboxCwd(savedData.cwd);
+
+    setSession((prev) => ({
+      ...prev,
+      terminalLines: [
+        ...prev.terminalLines,
+        {
+          id: `save-${Date.now()}`,
+          type: savedData.invalid_target ? "error" : "success",
+          text: savedData.stdout,
+          timestamp: ts,
+        },
+      ],
+    }));
+
+    if (runBenchmarkAfter && !savedData.invalid_target) {
+      const bmRes = await fetch("/api/terminal/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: sandboxSessionId,
+          scenarioId: scenario.id,
+          scenarioCode: scenario.code,
+          scenarioTitle: scenario.title,
+          incidentContext: `${currentNode.title}: ${currentNode.subtitle}`,
+          bottleneckNode: predState.bottleneckNode,
+          trajectoryHistory,
+          p95_ms: predState.p95Latency,
+          error_rate_pct: predState.errorRate,
+          active_connections: predState.activeConnections,
+          cli_command: "npm test",
+          user_hypothesis: "Immediate queue drain & latency drop",
+          expected_hypothesis: "Immediate queue drain & latency drop",
+        }),
+      });
+      const bmData = (await bmRes.json()) as TerminalExecuteResponse;
+      const bm = bmData.benchmark;
+      const passed = Boolean(bm?.passed);
+      const nextP95 = bmData.next_p95_ms;
+      const nextErr = bmData.next_error_rate_pct;
+      const predP95 = computePredictedP95({
+        prevActualP95: predState.p95Latency,
+        actualP95: nextP95,
+        accuracyPct: bmData.accuracy_pct,
+        hypothesisId: "mut_drain_drop",
+        hypothesisLabel: "Immediate queue drain & latency drop",
+        curveEffect: "drop",
+        isDiagnosticMode: false,
+        stepIndex: predState.telemetryHistory.length,
+      });
+
+      setPredState((prev) => ({
+        ...prev,
+        p95Latency: nextP95,
+        errorRate: nextErr,
+        calibrationAttempts: prev.calibrationAttempts + 1,
+        calibrationHits: prev.calibrationHits + (passed ? 1 : 0),
+        calibrationPoints: prev.calibrationPoints + (passed ? 15 : 0),
+        nodeHealth: passed
+          ? { users: "healthy", edge: "healthy", pods: "healthy", cache: "healthy", db: "healthy" }
+          : prev.nodeHealth,
+        telemetryHistory: [
+          ...prev.telemetryHistory.slice(-29),
+          {
+            step: prev.telemetryHistory.length,
+            label: "npm test",
+            actualLatencyMs: nextP95,
+            predictedLatencyMs: predP95,
+            actualErrorRate: nextErr,
+            predictedErrorRate: passed ? 0.2 : prev.errorRate,
+            predictedLabel: "Immediate queue drain & latency drop",
+            predictedPlainLabel: "Traffic clears & wait times drop",
+            actualOutcomeLabel: bm?.summary ?? bmData.evaluation_reason,
+            actualOutcomePlainLabel: bm?.summary ?? bmData.evaluation_reason,
+            matched: passed,
+          },
+        ],
+      }));
+      setLastEvalSummary(bm?.summary ?? bmData.evaluation_reason);
+      setLastEvalPlainSummary(bm?.summary ?? bmData.evaluation_reason);
+      setTrajectoryHistory((prev) => [
+        ...prev,
+        {
+          stepNumber: prev.length + 1,
+          command: "npm test",
+          hypothesis: "Immediate queue drain & latency drop",
+          accuracyPct: bmData.accuracy_pct,
+          p95Ms: nextP95,
+          prevP95Ms: predState.p95Latency,
+          errorRatePct: nextErr,
+          prevErrorRatePct: predState.errorRate,
+          stateDeltaType: bmData.state_delta_type,
+          modelConfidence: bmData.model_confidence,
+          evaluationReason: bm?.summary ?? bmData.evaluation_reason,
+          inferenceSource: bmData.source,
+          engineSource: bmData.engineSource,
+          modelId: bmData.model_id,
+          elapsedSec,
+        },
+      ]);
+      setSession((prev) => ({
+        ...prev,
+        commandsRun: [...prev.commandsRun, "npm test"],
+        metrics: {
+          ...prev.metrics,
+          errorRate: nextErr,
+          p99LatencyMs: Math.round(nextP95 * 1.12),
+          uptimeScore: passed ? 99.8 : prev.metrics.uptimeScore,
+          revenueAtRiskUsd: passed ? 0 : prev.metrics.revenueAtRiskUsd,
+        },
+        terminalLines: [
+          ...prev.terminalLines,
+          {
+            id: `in-bm-${Date.now()}`,
+            type: "input",
+            text: `${sandboxCwd} $ npm test`,
+            timestamp: ts,
+          },
+          {
+            id: `out-bm-${Date.now()}`,
+            type: passed ? "success" : "error",
+            text: bmData.stdout,
+            timestamp: ts,
+          },
+        ],
+      }));
+    }
   };
 
   const handleRequestBeginnerOption = (opt: SubStepBeginnerOption) => {
@@ -651,6 +887,7 @@ export default function SimWorkspace() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          sessionId: sandboxSessionId,
           scenarioId: scenario.id,
           scenarioCode: scenario.code,
           scenarioTitle: scenario.title,
@@ -678,6 +915,9 @@ export default function SimWorkspace() {
     }
 
     const ts = new Date().toTimeString().slice(0, 8);
+    if (modelResult?.cwd) {
+      setSandboxCwd(modelResult.cwd);
+    }
     const engineSource = modelResult?.engineSource ?? "fallback";
     const strictCheck =
       pendingAction.kind === "command"
@@ -864,6 +1104,20 @@ export default function SimWorkspace() {
       ...evalResult.nextState,
       p95Latency: nextP95Ms,
       errorRate: nextErrorRatePct,
+      nodeHealth: modelResult?.benchmark?.ran
+        ? modelResult.benchmark.passed
+          ? {
+              users: "healthy",
+              edge: "healthy",
+              pods: "healthy",
+              cache: "healthy",
+              db: "healthy",
+            }
+          : {
+              ...predState.nodeHealth,
+              [predState.bottleneckNode]: "critical",
+            }
+        : evalResult.nextState.nodeHealth,
       calibrationPoints: predState.calibrationPoints + (isHit ? 15 : 0),
       calibrationHits: predState.calibrationHits + (isHit ? 1 : 0),
       telemetryHistory: syncedHistory,
@@ -1012,6 +1266,8 @@ export default function SimWorkspace() {
         if (
           !triggeredChoiceId &&
           (unrecognizedByTable ||
+            Boolean(modelResult?.codeBlock) ||
+            Boolean(modelResult?.benchmark?.ran) ||
             (engineSource === "fine-tuned-llm" && modelResult?.stdout?.trim()))
         ) {
           const dynamic = formatDynamicCliOutput(syncedNextState, pendingAction.rawInput);
@@ -1027,8 +1283,15 @@ export default function SimWorkspace() {
                 : finalSession.terminalLines),
               {
                 id: `dyn-${Date.now()}`,
-                type: dynamic.recognized || Boolean(modelResult?.stdout) ? "output" : "error",
-                text: resolvedStdout,
+                type: modelResult?.benchmark?.ran
+                  ? modelResult.benchmark.passed
+                    ? "success"
+                    : "error"
+                  : dynamic.recognized || Boolean(modelResult?.stdout)
+                  ? "output"
+                  : "error",
+                text: modelResult?.codeBlock && !modelResult?.benchmark?.ran ? "" : resolvedStdout,
+                codeBlock: modelResult?.codeBlock,
                 timestamp: ts,
               },
             ],
@@ -1247,6 +1510,8 @@ export default function SimWorkspace() {
     setTimelineEvents([]);
     setTrajectoryHistory([]);
     setExecutingStep(false);
+    setSandboxSessionId(`og-${Math.random().toString(36).slice(2, 10)}`);
+    setSandboxCwd("/workspace");
     setSubmittedRootCause("");
     setPendingAction(null);
     setSelectedPrediction(null);
@@ -1435,6 +1700,32 @@ export default function SimWorkspace() {
       return true;
     });
   }, [session.logs, logFilter, logSearch]);
+
+  const handleArchitectureNodeClick = (node: TopologyNodeKey) => {
+    if (isTerminal) return;
+    setLabStarted(true);
+    const { command } = getNodeSourceCommand(node, scenario.id);
+    void runDirectSandboxCommand(command);
+  };
+
+  const selectedLogNode = useMemo<TopologyNodeKey | null>(() => {
+    if (!selectedLogId) return null;
+    const found = session.logs.find((l) => l.id === selectedLogId);
+    return found ? mapLogToTopologyNode(found.service, found.message) : null;
+  }, [selectedLogId, session.logs]);
+
+  const highlightedArchitectureNode = hoveredLogNode ?? selectedLogNode;
+
+  const liveBlastPreview = useMemo(() => {
+    const activeCmd =
+      cliInput.trim() ||
+      (pendingAction && pendingAction.kind !== "patch" ? pendingAction.rawInput : "");
+    return predictCommandBlastRadius(
+      activeCmd,
+      scenario.id,
+      predState.bottleneckNode
+    );
+  }, [cliInput, pendingAction, scenario.id, predState.bottleneckNode]);
 
   const formatClock = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -1654,9 +1945,13 @@ export default function SimWorkspace() {
                 <button
                   key={log.id}
                   type="button"
+                  onMouseEnter={() =>
+                    setHoveredLogNode(mapLogToTopologyNode(log.service, log.message))
+                  }
+                  onMouseLeave={() => setHoveredLogNode(null)}
                   onClick={() => setSelectedLogId(log.id === selectedLogId ? null : log.id)}
-                  className={`w-full text-left rounded-xl px-2 py-1.5 flex gap-2 hover:bg-[#F3EEFF]/60 ${
-                    selectedLogId === log.id ? "bg-[#F3EEFF]" : ""
+                  className={`w-full text-left rounded-xl px-2 py-1.5 flex gap-2 hover:bg-[#F3EEFF]/60 transition-colors ${
+                    selectedLogId === log.id ? "bg-[#F3EEFF] ring-1 ring-[#3898EC]/35" : ""
                   }`}
                 >
                   <span className="text-[#24112B]/40 tabular-nums shrink-0">
@@ -1688,7 +1983,10 @@ export default function SimWorkspace() {
             lastSummary={lastEvalSummary}
             lastPlainSummary={lastEvalPlainSummary}
             plainEnglish={plainOn}
-            className="flex-[45] min-h-[220px] lg:min-h-0"
+            highlightedNode={highlightedArchitectureNode}
+            blastPreview={liveBlastPreview}
+            onNodeClick={handleArchitectureNodeClick}
+            className="flex-[50] min-h-[250px] lg:min-h-0"
           />
         </div>
 
@@ -1745,22 +2043,32 @@ export default function SimWorkspace() {
             className="terminal-scroll flex-1 min-h-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-5 cursor-text"
           >
             {session.terminalLines.map((line) => (
-              <pre
-                key={line.id}
-                className={`whitespace-pre-wrap break-words mb-1 ${
-                  line.type === "input"
-                    ? "text-zinc-100"
-                    : line.type === "system"
-                    ? "text-zinc-500"
-                    : line.type === "error"
-                    ? "text-red-400"
-                    : line.type === "success"
-                    ? "text-emerald-300 border-l border-emerald-400/50 pl-2"
-                    : "text-zinc-400"
-                }`}
-              >
-                {plainOn && line.plainText ? line.plainText : line.text}
-              </pre>
+              <div key={line.id}>
+                {(line.text || line.plainText) && (
+                  <pre
+                    className={`whitespace-pre-wrap break-words mb-1 ${
+                      line.type === "input"
+                        ? "text-zinc-100"
+                        : line.type === "system"
+                        ? "text-zinc-500"
+                        : line.type === "error"
+                        ? "text-red-400"
+                        : line.type === "success"
+                        ? "text-emerald-300 border-l border-emerald-400/50 pl-2"
+                        : "text-zinc-400"
+                    }`}
+                  >
+                    {plainOn && line.plainText ? line.plainText : line.text}
+                  </pre>
+                )}
+                {line.codeBlock && (
+                  <TerminalCodeBlockView
+                    block={line.codeBlock}
+                    disabled={isTerminal}
+                    onSaveCode={handleSaveInlineCode}
+                  />
+                )}
+              </div>
             ))}
             <div ref={terminalEndRef} />
           </div>
@@ -1792,7 +2100,7 @@ export default function SimWorkspace() {
                   ? `Apply patch: ${pendingAction.submission.filename}`
                   : pendingAction.label}
               </p>
-              <div className="grid sm:grid-cols-3 gap-1.5">
+              <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-1.5">
                 {activePredictionSet.choices.map((opt, idx) => {
                   const active = selectedPrediction === opt.id;
                   return (
@@ -1864,6 +2172,9 @@ export default function SimWorkspace() {
           )}
 
           <div className="shrink-0 h-11 flex items-center gap-2 px-4 border-t border-white/10 font-mono text-xs">
+            <span className="text-sky-400/80 shrink-0 hidden sm:inline">
+              {sandboxCwd.replace(/^\/workspace/, "~")}
+            </span>
             <span className="text-emerald-400">$</span>
             <input
               ref={inputRef}
@@ -1879,7 +2190,7 @@ export default function SimWorkspace() {
                 isTerminal
                   ? "incident closed"
                   : pendingAction
-                  ? "lock your prediction above (1/2/3 + Enter)..."
+                  ? "lock your prediction above (1/2/3/4 + Enter)..."
                   : "type a command (e.g. kubectl get pods, redis-cli info, top, ss -s)"
               }
               className="flex-1 bg-transparent text-zinc-100 caret-emerald-400 placeholder:text-zinc-600 focus:outline-none disabled:opacity-50"

@@ -13,6 +13,13 @@ import {
   validateShellCommand,
 } from "@/lib/sreShell";
 import {
+  ensureSessionSandbox,
+  executeSandboxCommand,
+  formatCwdDisplay,
+  isSandboxNativeCommand,
+  writeSandboxFile,
+} from "@/lib/sandboxFs";
+import {
   classifyStateDeltaType,
   type InferenceSource,
   type StateDeltaType,
@@ -44,6 +51,13 @@ function isPlaceholderToken(token: string | undefined): boolean {
 function looksLikeCliError(stdout: string): boolean {
   return /(name or service not known|could not resolve host|unknown flag|unrecognized option|err unknown command|doesn't have a resource type|unknown command|command not found)/i.test(
     stdout
+  );
+}
+
+function isGeneralShellHypothesis(hypothesis: string | undefined): boolean {
+  if (!hypothesis) return false;
+  return /(general workspace|shell check|no traffic impact|general_shell_neutral)/i.test(
+    hypothesis
   );
 }
 
@@ -439,7 +453,11 @@ function buildDeterministicTrajectoryFallback(
     evaluationReason = `Read-only probe confirmed ${expectedLabel || `${bn} bottleneck`} without mutating traffic (p95 ${nextP95}ms, err ${nextErr}%).`;
   }
 
-  const accuracyPct = exactMatch
+  const accuracyPct = isGeneralShellHypothesis(body.user_hypothesis)
+    ? stateDeltaType === "diagnostic"
+      ? 96
+      : 20
+    : exactMatch
     ? priorDiagnostics > 0 || actionKind === "remediation"
       ? 96
       : 92
@@ -537,6 +555,162 @@ export async function POST(req: NextRequest) {
   const configuredModel = process.env.HF_MODEL_ID?.trim();
   const endpointUrl = process.env.HF_ENDPOINT_URL?.trim();
   const hfToken = process.env.HF_TOKEN?.trim() || "";
+  const sessionId = body.sessionId || `sess-${body.scenarioId}`;
+
+  // 0A. Inline Code Editor save (`writeFile`) -> mutates real sandbox file on disk
+  if (body.writeFile?.filePath) {
+    const meta = ensureSessionSandbox(sessionId, body.scenarioId);
+    const saved = writeSandboxFile(
+      sessionId,
+      body.scenarioId,
+      body.writeFile.filePath,
+      body.writeFile.content ?? ""
+    );
+    if (!saved.ok) {
+      return NextResponse.json(
+        {
+          stdout: saved.error,
+          next_p95_ms: Math.round(body.p95_ms),
+          next_error_rate_pct: body.error_rate_pct,
+          accuracy_pct: 0,
+          model_confidence: 1,
+          evaluation_reason: saved.error,
+          state_delta_type: "diagnostic",
+          engineSource: "fallback",
+          source: "deterministic-fallback",
+          model_id: configuredModel || FINE_TUNED_LORA_MODEL,
+          invalid_target: true,
+          cwd: formatCwdDisplay(meta.root, meta.cwd),
+        } satisfies TerminalExecuteResponse,
+        { status: 200 }
+      );
+    }
+
+    return NextResponse.json(
+      {
+        stdout: `[SAVED] Updated ${saved.filePath} in sandbox workspace.\nRun 'npm test' or 'verify-fix' to benchmark your patch against 50,000 simulated Redis keys.`,
+        next_p95_ms: Math.round(body.p95_ms),
+        next_error_rate_pct: body.error_rate_pct,
+        accuracy_pct: 100,
+        model_confidence: 0.99,
+        evaluation_reason: `Saved local edits to ${saved.filePath}. Run 'npm test' or 'verify-fix' to measure real latency.`,
+        state_delta_type: "diagnostic",
+        engineSource: "fallback",
+        source: "deterministic-fallback",
+        model_id: configuredModel || FINE_TUNED_LORA_MODEL,
+        cwd: formatCwdDisplay(meta.root, meta.cwd),
+        codeBlock: saved.codeBlock,
+      } satisfies TerminalExecuteResponse,
+      { status: 200 }
+    );
+  }
+
+  // 0B. Real Stateful Per-Session Sandbox Commands (fs ops, cd/pwd, sed, diff, node, npm test/verify-fix, ipconfig/ifconfig/ip)
+  if (!body.is_config_patch && isSandboxNativeCommand(body.cli_command)) {
+    const sandboxRes = await executeSandboxCommand(
+      sessionId,
+      body.scenarioId,
+      body.cli_command
+    );
+
+    if (sandboxRes.handled) {
+      if (!sandboxRes.valid) {
+        return NextResponse.json(
+          {
+            stdout: sandboxRes.stdout,
+            next_p95_ms: Math.round(body.p95_ms),
+            next_error_rate_pct: body.error_rate_pct,
+            accuracy_pct: 0,
+            model_confidence: 0.99,
+            evaluation_reason: `Sandbox command failed (${sandboxRes.errorType ?? "error"}): ${sandboxRes.stdout.split("\n")[0]}`,
+            state_delta_type: "diagnostic",
+            engineSource: "fallback",
+            source: "deterministic-fallback",
+            model_id: configuredModel || FINE_TUNED_LORA_MODEL,
+            invalid_target: true,
+            cwd: sandboxRes.cwdDisplay,
+          } satisfies TerminalExecuteResponse,
+          { status: 200 }
+        );
+      }
+
+      // Real Node vm benchmark on `npm test` / `verify-fix`
+      if (sandboxRes.benchmark?.ran) {
+        const bm = sandboxRes.benchmark;
+        const deltaType: StateDeltaType = bm.passed
+          ? "recovery"
+          : bm.complexity === "ERROR"
+          ? "cascade"
+          : "diagnostic";
+
+        const hypLower = (body.user_hypothesis || "").toLowerCase();
+        const predictedNeutral = isGeneralShellHypothesis(body.user_hypothesis);
+        const predictedDrop = /(drop|drain|clear|recover|healthy|fix|fast)/i.test(hypLower);
+        const predictedSpike = /(spike|fail|crash|error|slow|jam|bottleneck|lock)/i.test(hypLower);
+        const acc = predictedNeutral
+          ? deltaType === "diagnostic"
+            ? 92
+            : 20
+          : bm.passed
+          ? predictedDrop
+            ? 98
+            : 32
+          : predictedSpike || !predictedDrop
+          ? 91
+          : 25;
+
+        return NextResponse.json(
+          {
+            stdout: sandboxRes.stdout,
+            next_p95_ms: bm.nextP95Ms,
+            next_error_rate_pct: bm.nextErrorRatePct,
+            accuracy_pct: acc,
+            model_confidence: 0.98,
+            evaluation_reason: bm.summary,
+            state_delta_type: deltaType,
+            engineSource: "fallback",
+            source: "deterministic-fallback",
+            model_id: configuredModel || FINE_TUNED_LORA_MODEL,
+            cwd: sandboxRes.cwdDisplay,
+            codeBlock: sandboxRes.codeBlock,
+            benchmark: bm,
+          } satisfies TerminalExecuteResponse,
+          { status: 200 }
+        );
+      }
+
+      // Standard sandbox command or diff/file inspection (no live traffic mutation)
+      const hypLower = (body.user_hypothesis || "").trim().toLowerCase();
+      const expLower = (body.expected_hypothesis || "").trim().toLowerCase();
+      const matchedHyp =
+        isGeneralShellHypothesis(body.user_hypothesis) ||
+        !hypLower ||
+        !expLower ||
+        hypLower === expLower ||
+        hypLower.includes(expLower) ||
+        expLower.includes(hypLower);
+
+      return NextResponse.json(
+        {
+          stdout: sandboxRes.stdout,
+          next_p95_ms: Math.round(body.p95_ms),
+          next_error_rate_pct: body.error_rate_pct,
+          accuracy_pct: matchedHyp ? 96 : 28,
+          model_confidence: 0.96,
+          evaluation_reason: sandboxRes.codeBlock
+            ? `Inspected ${sandboxRes.codeBlock.filePath} in sandbox (${sandboxRes.codeBlock.isPatched ? "patched" : "faulty O(N) pattern visible"}).`
+            : `Executed '${body.cli_command}' in ${sandboxRes.cwdDisplay} without mutating production traffic.`,
+          state_delta_type: "diagnostic",
+          engineSource: "fallback",
+          source: "deterministic-fallback",
+          model_id: configuredModel || FINE_TUNED_LORA_MODEL,
+          cwd: sandboxRes.cwdDisplay,
+          codeBlock: sandboxRes.codeBlock,
+        } satisfies TerminalExecuteResponse,
+        { status: 200 }
+      );
+    }
+  }
 
   // 1. LIVE LLM FIRST: Dedicated hosted LoRA endpoint (HF_ENDPOINT_URL)
   if (endpointUrl && !isPlaceholderToken(endpointUrl)) {

@@ -14,12 +14,60 @@ export interface PredictionHypothesis {
   curveEffect: "drop" | "steady" | "spike";
 }
 
+export const GENERAL_SHELL_CHOICE_ID = "general_shell_neutral";
+
+export const GENERAL_SHELL_HYPOTHESIS: PredictionHypothesis = {
+  id: GENERAL_SHELL_CHOICE_ID,
+  label: "General workspace / shell check",
+  subtext: "No traffic impact — local file, directory, or host utility",
+  plainLabel: "General workspace / shell check (no traffic impact)",
+  plainSubtext: "Local folder, file, or network check — won't change live traffic",
+  curveEffect: "steady",
+};
+
+const GENERAL_UTILITY_BINS = new Set([
+  "mkdir",
+  "cd",
+  "ls",
+  "pwd",
+  "ipconfig",
+  "ifconfig",
+  "ip",
+  "touch",
+  "cat",
+  "nl",
+  "head",
+  "tail",
+  "grep",
+  "egrep",
+  "echo",
+  "cp",
+  "mv",
+  "rm",
+  "clear",
+  "help",
+  "?",
+  "node",
+]);
+
+/**
+ * Returns true for general workspace / OS shell utility commands that should
+ * auto-select the 4th neutral Prediction Gate option by default.
+ */
+export function isGeneralUtilityCommand(rawCommand: string): boolean {
+  const firstSeg = splitChainedCommands(rawCommand.trim())[0] ?? rawCommand.trim();
+  const firstPipe = splitPipeStages(firstSeg)[0] ?? firstSeg;
+  const bin = firstPipe.split(/\s+/)[0]?.toLowerCase() ?? "";
+  return GENERAL_UTILITY_BINS.has(bin);
+}
+
 export interface PredictionChoiceSet {
   prompt: string;
   plainPrompt: string;
   mode: "diagnostic" | "mutation";
   choices: PredictionHypothesis[];
   expectedChoiceId: string;
+  defaultSelectedChoiceId?: string;
 }
 
 export interface ScenarioPredictionContext {
@@ -95,11 +143,12 @@ const VALID_COMMAND_PREFIXES: RegExp[] = [
   /^(pg_stat_activity|pg_locks)(\s+|$)/,
   /^(psql|pgbouncer)(\s+|$)/,
   /^explain(\s+analyze)?(\s+|$)/,
-  /^(curl|dig|nslookup|openssl|ping)(\s+|$)/,
-  /^(top|htop|uptime|ss|netstat|lsof|free|df|ps|dmesg|cat|head|tail|grep|egrep|diff|kill)(\s+|$)/,
+  /^(curl|dig|nslookup|openssl|ping|ipconfig|ifconfig|ip)(\s+|$)/,
+  /^(top|htop|uptime|ss|netstat|lsof|free|df|ps|dmesg|cat|nl|head|tail|grep|egrep|diff|sed|kill)(\s+|$)/,
+  /^(pwd|cd|ls|mkdir|touch|rm|cp|mv|echo|node|npm|verify-fix)(\s+|$)/,
   /^git\s+(diff|log|status|show)\b/,
-  /^(vault|cdnctl|queue-cli|flags|rds-ctl|kms-policy|statuspage|ingress|ci|ledger|envoyctl|coredns|istioctl|cert-manager|echo)(\s+|$)/,
-  /^(help|\?|clear|status|ls)(\s+|$)/,
+  /^(vault|cdnctl|queue-cli|flags|rds-ctl|kms-policy|statuspage|ingress|ci|ledger|envoyctl|coredns|istioctl|cert-manager)(\s+|$)/,
+  /^(help|\?|clear|status)(\s+|$)/,
 ];
 
 export interface CommandTargetValidationResult {
@@ -318,6 +367,9 @@ export function classifyRawInput(
     /config\s+set/,
     /flags\s+set/,
     /kubectl\s+(scale|set|patch)/,
+    /^npm\s+test\b/,
+    /^npm\s+run\s+verify-fix\b/,
+    /^verify-fix\b/,
   ];
   if (remediationPatterns.some((re) => re.test(text))) {
     return "remediation";
@@ -433,10 +485,12 @@ export function getPredictionChoices(
       prompt: "How will production telemetry react?",
       plainPrompt: "What will happen to live traffic after this change?",
       mode: "mutation",
-      choices: rawMutationChoices,
+      choices: [...rawMutationChoices, GENERAL_SHELL_HYPOTHESIS],
       expectedChoiceId,
     };
   }
+
+  const isUtility = isGeneralUtilityCommand(rawCommand);
 
   // 2. Diagnostic / inspection probes
   const isRecovered =
@@ -473,11 +527,15 @@ export function getPredictionChoices(
       prompt: "What will this probe reveal?",
       plainPrompt: "What do you expect this check to show?",
       mode: "diagnostic",
-      choices: deterministicShuffle(
-        verifyChoices,
-        `${scenarioContext.scenarioId}:verify:${rawCommand}`
-      ),
-      expectedChoiceId: "diag_recovered_ok",
+      choices: [
+        ...deterministicShuffle(
+          verifyChoices,
+          `${scenarioContext.scenarioId}:verify:${rawCommand}`
+        ),
+        GENERAL_SHELL_HYPOTHESIS,
+      ],
+      expectedChoiceId: isUtility ? GENERAL_SHELL_CHOICE_ID : "diag_recovered_ok",
+      defaultSelectedChoiceId: isUtility ? GENERAL_SHELL_CHOICE_ID : undefined,
     };
   }
 
@@ -766,11 +824,15 @@ export function getPredictionChoices(
     prompt: "What will this probe reveal?",
     plainPrompt: "What do you expect this check to show?",
     mode: "diagnostic",
-    choices: deterministicShuffle(
-      diagChoices,
-      `${scenarioContext.scenarioId}:${rawCommand}`
-    ),
-    expectedChoiceId,
+    choices: [
+      ...deterministicShuffle(
+        diagChoices,
+        `${scenarioContext.scenarioId}:${rawCommand}`
+      ),
+      GENERAL_SHELL_HYPOTHESIS,
+    ],
+    expectedChoiceId: isUtility ? GENERAL_SHELL_CHOICE_ID : expectedChoiceId,
+    defaultSelectedChoiceId: isUtility ? GENERAL_SHELL_CHOICE_ID : undefined,
   };
 }
 
@@ -1094,6 +1156,13 @@ export function computePredictedP95(params: {
     stepIndex = 1,
   } = params;
 
+  // 0. Neutral general workspace / shell check -> flat predicted curve
+  if (hypothesisId === GENERAL_SHELL_CHOICE_ID) {
+    return accuracyPct >= 75
+      ? Math.max(80, Math.round(actualP95))
+      : Math.max(120, Math.round(prevActualP95));
+  }
+
   // Only keep predicted_p95 within ±3% of actual_p95 when the hypothesis accurately matches (>= 75%)
   if (accuracyPct >= 75) {
     const jitter = stepIndex % 2 === 0 ? 1.02 : 0.98;
@@ -1280,7 +1349,10 @@ export function evaluateAction(
   const actualOutcome = choiceSet.expectedChoiceId;
   const actualOutcomeLabel = expectedObj?.label ?? actualOutcome;
   const actualOutcomePlainLabel = expectedObj?.plainLabel ?? actualOutcomeLabel;
-  const predictionMatched = userPrediction === actualOutcome;
+  const predictionMatched =
+    userPrediction === GENERAL_SHELL_CHOICE_ID
+      ? actionKind === "diagnostic" || actionKind === "neutral"
+      : userPrediction === actualOutcome;
   const pointsAwarded = predictionMatched ? 15 : 0;
   const stepNum = state.telemetryHistory.length;
   const shortLabel =

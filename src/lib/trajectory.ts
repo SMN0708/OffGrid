@@ -22,7 +22,28 @@ export interface TrajectoryNode {
   elapsedSec?: number;
 }
 
+export interface TerminalCodeBlock {
+  filePath: string;
+  mode: "diff" | "file";
+  content: string;
+  diffLines?: string[];
+  buggyLineNumbers?: number[];
+  isPatched: boolean;
+}
+
+export interface BenchmarkOutcome {
+  ran: boolean;
+  passed: boolean;
+  measuredMs: number;
+  keysTested: number;
+  complexity: "O(1)" | "O(N)" | "ERROR";
+  nextP95Ms: number;
+  nextErrorRatePct: number;
+  summary: string;
+}
+
 export interface TerminalExecuteRequest {
+  sessionId?: string;
   scenarioId: string;
   scenarioCode: string;
   scenarioTitle: string;
@@ -38,6 +59,10 @@ export interface TerminalExecuteRequest {
   is_config_patch?: boolean;
   is_valid_config_patch?: boolean;
   is_invalid_config_patch?: boolean;
+  writeFile?: {
+    filePath: string;
+    content: string;
+  };
 }
 
 export interface TerminalExecuteResponse {
@@ -52,6 +77,9 @@ export interface TerminalExecuteResponse {
   source: InferenceSource;
   model_id: string;
   invalid_target?: boolean;
+  cwd?: string;
+  codeBlock?: TerminalCodeBlock;
+  benchmark?: BenchmarkOutcome;
 }
 
 export function classifyStateDeltaType(

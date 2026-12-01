@@ -146,11 +146,21 @@ export interface ScenarioDefinition {
   nodes: Record<string, ScenarioNode>;
 }
 
+export interface TerminalLineCodeBlock {
+  filePath: string;
+  mode: "diff" | "file";
+  content: string;
+  diffLines?: string[];
+  buggyLineNumbers?: number[];
+  isPatched: boolean;
+}
+
 export interface TerminalLine {
   id: string;
   type: "input" | "output" | "system" | "error" | "success";
   text: string;
   plainText?: string;
+  codeBlock?: TerminalLineCodeBlock;
   timestamp: string;
 }
 

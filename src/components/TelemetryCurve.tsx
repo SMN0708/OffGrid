@@ -1,36 +1,20 @@
 "use client";
 
 import type {
-  NodeHealthStatus,
   PredictionEngineState,
   TopologyNodeKey,
 } from "@/lib/predictionEngine";
-
-const NODES: { key: TopologyNodeKey; label: string }[] = [
-  { key: "users", label: "Users" },
-  { key: "edge", label: "Edge" },
-  { key: "pods", label: "Pods" },
-  { key: "cache", label: "Cache" },
-  { key: "db", label: "DB" },
-];
-
-const STATUS_STYLE: Record<NodeHealthStatus, string> = {
-  healthy: "bg-[#1F6E58]/12 text-[#1F6E58] border-[#1F6E58]/25",
-  degraded: "bg-amber-100 text-amber-800 border-amber-300/60",
-  critical: "bg-[#FF5A36]/15 text-[#C2381B] border-[#FF5A36]/35",
-};
-
-const DOT_STYLE: Record<NodeHealthStatus, string> = {
-  healthy: "bg-[#1F6E58]",
-  degraded: "bg-amber-500",
-  critical: "bg-[#FF5A36] animate-pulse",
-};
+import type { BlastImpact } from "@/lib/blastRadius";
+import ArchitectureCanvas from "@/components/ArchitectureCanvas";
 
 interface TelemetryCurveProps {
   state: PredictionEngineState;
   lastSummary: string | null;
   lastPlainSummary?: string | null;
   plainEnglish?: boolean;
+  highlightedNode?: TopologyNodeKey | null;
+  blastPreview?: Partial<Record<TopologyNodeKey, BlastImpact>>;
+  onNodeClick?: (node: TopologyNodeKey) => void;
   className?: string;
 }
 
@@ -39,6 +23,9 @@ export default function TelemetryCurve({
   lastSummary,
   lastPlainSummary,
   plainEnglish = false,
+  highlightedNode = null,
+  blastPreview,
+  onNodeClick,
   className = "",
 }: TelemetryCurveProps) {
   const history = state.telemetryHistory;
@@ -94,28 +81,13 @@ export default function TelemetryCurve({
         </span>
       </div>
 
-      {/* 5-node topology strip */}
-      <div className="flex items-center gap-1 flex-wrap shrink-0">
-        {NODES.map((node, idx) => {
-          const st = state.nodeHealth[node.key];
-          const isBottleneck = state.bottleneckNode === node.key && st !== "healthy";
-          return (
-            <div key={node.key} className="flex items-center gap-1">
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold ${STATUS_STYLE[st]} ${
-                  isBottleneck ? "ring-1 ring-[#FF5A36]/50" : ""
-                }`}
-              >
-                <span className={`h-1.5 w-1.5 rounded-full ${DOT_STYLE[st]}`} />
-                {node.label}
-              </span>
-              {idx < NODES.length - 1 && (
-                <span className="text-[10px] text-[#24112B]/30">→</span>
-              )}
-            </div>
-          );
-        })}
-      </div>
+      {/* Interactive Live Request-Flow & Blast-Radius Architecture Canvas */}
+      <ArchitectureCanvas
+        state={state}
+        highlightedNode={highlightedNode}
+        blastPreview={blastPreview}
+        onNodeClick={onNodeClick}
+      />
 
       {/* Multi-point Predicted vs Actual SVG curve */}
       <div className="flex-1 min-h-0 flex flex-col justify-between rounded-2xl bg-[#F6F5F9] p-2.5">

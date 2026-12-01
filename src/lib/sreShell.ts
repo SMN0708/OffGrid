@@ -815,26 +815,6 @@ function validateSinglePipeline(segment: string): ShellValidationResult {
   }
 
   if (bin === "cat" || bin === "head" || bin === "tail") {
-    const knownFiles = new Set([
-      "deploy-hotfix.diff",
-      "./deploy-hotfix.diff",
-      "hotfix.patch",
-      "config/redis.conf",
-      "./config/redis.conf",
-      "/etc/redis/redis.conf",
-      "config/queue.yaml",
-      "./config/queue.yaml",
-      "queue.yaml",
-      "deployment.yaml",
-      "./deployment.yaml",
-      "k8s/deployment.yaml",
-      "nginx.conf",
-      "./nginx.conf",
-      "/etc/nginx/nginx.conf",
-      "/var/log/syslog",
-      "/var/log/nginx/error.log",
-      "/etc/hosts",
-    ]);
     const fileArgs = args.filter((a, idx, arr) => {
       if (a.startsWith("-")) return false;
       const prev = arr[idx - 1];
@@ -850,12 +830,13 @@ function validateSinglePipeline(segment: string): ShellValidationResult {
         error: `${bin}: missing file operand`,
       };
     }
+    // Block obvious host escape paths; sandbox-local files are verified against real disk in sandboxFs.ts
     for (const f of fileArgs) {
-      if (!knownFiles.has(f) && !f.endsWith(".diff") && !f.endsWith(".patch")) {
+      if (f.includes("..") || /^[a-zA-Z]:|^\\\\/.test(f)) {
         return {
           valid: false,
           errorType: "file",
-          error: `${bin}: ${f}: No such file or directory`,
+          error: `${bin}: ${f}: Permission denied (sandbox jail)`,
         };
       }
     }
@@ -871,34 +852,11 @@ function validateSinglePipeline(segment: string): ShellValidationResult {
     }
     if (positionals.length >= 2) {
       const targetFile = positionals[positionals.length - 1];
-      const knownFiles = new Set([
-        "deploy-hotfix.diff",
-        "./deploy-hotfix.diff",
-        "hotfix.patch",
-        "config/redis.conf",
-        "./config/redis.conf",
-        "/etc/redis/redis.conf",
-        "deployment.yaml",
-        "./deployment.yaml",
-        "k8s/deployment.yaml",
-        "nginx.conf",
-        "./nginx.conf",
-        "/etc/nginx/nginx.conf",
-        "/var/log/syslog",
-        "/var/log/nginx/error.log",
-        "/etc/hosts",
-      ]);
-      if (
-        !knownFiles.has(targetFile) &&
-        !targetFile.endsWith(".diff") &&
-        !targetFile.endsWith(".patch") &&
-        targetFile !== "." &&
-        targetFile !== "./"
-      ) {
+      if (targetFile.includes("..") || /^[a-zA-Z]:|^\\\\/.test(targetFile)) {
         return {
           valid: false,
           errorType: "file",
-          error: `grep: ${targetFile}: No such file or directory`,
+          error: `grep: ${targetFile}: Permission denied (sandbox jail)`,
         };
       }
     }
