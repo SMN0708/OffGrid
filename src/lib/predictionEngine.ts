@@ -8,11 +8,14 @@ export interface PredictionHypothesis {
   id: string;
   label: string;
   subtext: string;
+  plainLabel: string;
+  plainSubtext: string;
   curveEffect: "drop" | "steady" | "spike";
 }
 
 export interface PredictionChoiceSet {
   prompt: string;
+  plainPrompt: string;
   mode: "diagnostic" | "mutation";
   choices: PredictionHypothesis[];
   expectedChoiceId: string;
@@ -60,9 +63,11 @@ export interface ActionEvaluationResult {
   actionKind: "diagnostic" | "remediation" | "destructive" | "neutral";
   actualOutcome: PredictionChoice;
   actualOutcomeLabel: string;
+  actualOutcomePlainLabel: string;
   predictionMatched: boolean;
   pointsAwarded: number;
   summary: string;
+  plainSummary: string;
   injectedLogs: LogEntry[];
   terminalFeedback: string;
 }
@@ -342,18 +347,24 @@ export function getPredictionChoices(
         id: "mut_drain_drop",
         label: "Immediate queue drain & latency drop",
         subtext: "Saturated path clears and p95 latency trends back to baseline",
+        plainLabel: "Traffic clears & wait times drop",
+        plainSubtext: "The jam clears up quickly and user requests start finishing fast again",
         curveEffect: "drop",
       },
       {
         id: "mut_cold_spike",
         label: "Brief spike from cold-start / failover",
         subtext: "Reconnect burst, table lock, or cache invalidation elevates errors",
+        plainLabel: "Errors jump higher temporarily",
+        plainSubtext: "Servers reconnecting at once, table locks, or wiped data make things worse first",
         curveEffect: "spike",
       },
       {
         id: "mut_shift_flat",
         label: "Load shifts with no latency relief",
         subtext: "Traffic relocates across nodes while the bottleneck stays saturated",
+        plainLabel: "Traffic moves, but stays slow",
+        plainSubtext: "Work shifts around without actually unclogging the jammed part",
         curveEffect: "steady",
       },
     ];
@@ -372,6 +383,7 @@ export function getPredictionChoices(
 
     return {
       prompt: "How will production telemetry react?",
+      plainPrompt: "What will happen to live traffic after this change?",
       mode: "mutation",
       choices: rawMutationChoices,
       expectedChoiceId,
@@ -388,23 +400,30 @@ export function getPredictionChoices(
         id: "diag_recovered_ok",
         label: "Healthy baseline restored across nodes",
         subtext: "Latency, pool depth, and error ratio hold within target SLA",
+        plainLabel: "Everything looks healthy again",
+        plainSubtext: "Wait times are low, connections are free, and almost no users see errors",
         curveEffect: "steady",
       },
       {
         id: "diag_residual_queue",
         label: "Residual retry backlog still draining",
         subtext: "Secondary upstream queues remain elevated despite primary recovery",
+        plainLabel: "Leftover retries are still clearing",
+        plainSubtext: "The main fix worked, but a queue of old retries is still catching up",
         curveEffect: "steady",
       },
       {
         id: "diag_secondary_lag",
         label: "Downstream replication or cache lag",
         subtext: "Secondary nodes trail behind the recovered primary path",
+        plainLabel: "Backup servers are still catching up",
+        plainSubtext: "Some regional or replica servers haven't synced with the fix yet",
         curveEffect: "steady",
       },
     ];
     return {
       prompt: "What will this probe reveal?",
+      plainPrompt: "What do you expect this check to show?",
       mode: "diagnostic",
       choices: deterministicShuffle(
         verifyChoices,
@@ -424,18 +443,24 @@ export function getPredictionChoices(
           id: "diag_compute_pods",
           label: "Compute / Pod saturation",
           subtext: "Checkout pods crashing or OOM-restarting under flash-sale volume",
+          plainLabel: "Payment servers are crashing",
+          plainSubtext: "The app servers themselves are restarting or running out of CPU/RAM",
           curveEffect: "steady",
         },
         {
           id: "diag_cache_bottleneck",
           label: "Cache / Upstream bottleneck (pods healthy)",
           subtext: "App pods running while Redis pool slots or slowlog commands stall",
+          plainLabel: "Cache notepad is jammed (servers fine)",
+          plainSubtext: "Payment servers are alive, but Redis lanes are full and stalling requests",
           curveEffect: "steady",
         },
         {
           id: "diag_db_locks",
           label: "Primary DB locks or pool exhaustion",
           subtext: "PostgreSQL query locks or max connections blocking ledger writes",
+          plainLabel: "Main database is jammed",
+          plainSubtext: "Payments are stuck waiting for the main database to finish locked writes",
           curveEffect: "steady",
         },
       ];
@@ -448,18 +473,24 @@ export function getPredictionChoices(
           id: "diag_origin_missing",
           label: "Origin signing mismatch in Vault",
           subtext: "Auth origin failing to publish the newly rotated signing key",
+          plainLabel: "Main login server lost the new key",
+          plainSubtext: "The central key vault or login server forgot to publish key v2",
           curveEffect: "steady",
         },
         {
           id: "diag_edge_cache_stale",
           label: "Edge CDN serving stale public key list",
           subtext: "Origin publishes both keys while edge caches pin an outdated copy",
+          plainLabel: "Local CDN copy of keys is outdated",
+          plainSubtext: "The main server has both keys, but Mumbai's local cache is still handing out the old list",
           curveEffect: "steady",
         },
         {
           id: "diag_gateway_cpu",
           label: "Gateway pod CPU or socket exhaustion",
           subtext: "Mumbai edge gateways dropping tokens due to compute saturation",
+          plainLabel: "Mumbai front-door servers are overloaded",
+          plainSubtext: "Too many login requests are maxing out gateway CPU and dropping connections",
           curveEffect: "steady",
         },
       ];
@@ -472,18 +503,24 @@ export function getPredictionChoices(
           id: "diag_db_seqscan",
           label: "Unindexed table scan saturating DB CPU",
           subtext: "Full sequential scans on orders starving checkout write queries",
+          plainLabel: "Slow full-table search is maxing out the database",
+          plainSubtext: "A missing index forces the database to read millions of rows, blocking new carts",
           curveEffect: "steady",
         },
         {
           id: "diag_compute_pods",
           label: "Checkout API pod crash loop",
           subtext: "Application containers restarting or leaking memory under cart load",
+          plainLabel: "Cart app servers are crashing",
+          plainSubtext: "The checkout web servers keep restarting under shopping traffic",
           curveEffect: "steady",
         },
         {
           id: "diag_cache_bottleneck",
           label: "Cache pool exhaustion upstream",
           subtext: "Redis connection timeouts queuing requests before reaching Postgres",
+          plainLabel: "Redis cache is out of lanes",
+          plainSubtext: "Requests are getting stuck waiting on Redis before they ever reach Postgres",
           curveEffect: "steady",
         },
       ];
@@ -496,18 +533,24 @@ export function getPredictionChoices(
           id: "diag_pod_oom",
           label: "Container memory exhaustion (OOMKilled)",
           subtext: "Upload pods exceeding container memory limits and cycling restarts",
+          plainLabel: "Upload servers are running out of RAM",
+          plainSubtext: "Big photo uploads fill up the 512MB RAM cap, causing Kubernetes to kill and restart pods",
           curveEffect: "steady",
         },
         {
           id: "diag_object_store",
           label: "Object storage upstream throttling",
           subtext: "S3 write rate limits causing upload handlers to time out cleanly",
+          plainLabel: "File storage (S3) is slowing us down",
+          plainSubtext: "The photo servers are fine, but S3 storage is rejecting uploads too quickly",
           curveEffect: "steady",
         },
         {
           id: "diag_db_locks",
           label: "Profile DB lock contention",
           subtext: "Database row locks blocking avatar metadata updates",
+          plainLabel: "Main database is jammed",
+          plainSubtext: "Uploads are stuck waiting for locked profile rows in the database",
           curveEffect: "steady",
         },
       ];
@@ -520,18 +563,24 @@ export function getPredictionChoices(
           id: "diag_retry_storm",
           label: "Worker retry storm amplifying partner 429s",
           subtext: "Tight zero-delay retry loops flooding the slowed external gateway",
+          plainLabel: "Nonstop instant retries are flooding the SMS partner",
+          plainSubtext: "Workers keep retrying with 0ms pause, causing the partner to block us with 429 errors",
           curveEffect: "steady",
         },
         {
           id: "diag_pod_oom",
           label: "Worker pod OOM crash loop",
           subtext: "Notification consumers running out of RAM from large queue payloads",
+          plainLabel: "Worker servers are crashing from low RAM",
+          plainSubtext: "The background alert senders keep running out of memory and restarting",
           curveEffect: "steady",
         },
         {
           id: "diag_db_locks",
           label: "Primary DB locks stalling alert inserts",
           subtext: "Database write contention backing up outbound message jobs",
+          plainLabel: "Main database is jammed",
+          plainSubtext: "Messages are stuck waiting for locked writes in the main database",
           curveEffect: "steady",
         },
       ];
@@ -544,18 +593,24 @@ export function getPredictionChoices(
           id: "diag_compute_pods",
           label: "Compute / Pod saturation",
           subtext: "Application replicas restarting or CPU-throttled under load",
+          plainLabel: "App servers are crashing or overloaded",
+          plainSubtext: "Containers are restarting or hitting their CPU/memory limits",
           curveEffect: "steady",
         },
         {
           id: "diag_cache_bottleneck",
           label: "Cache / Upstream bottleneck (pods healthy)",
           subtext: "Upstream cache or edge layer stalling while app pods stay alive",
+          plainLabel: "Cache or edge layer is jammed (servers fine)",
+          plainSubtext: "App servers are running normally, but the cache or edge layer is backed up",
           curveEffect: "steady",
         },
         {
           id: "diag_db_locks",
           label: "Primary DB locks or pool exhaustion",
           subtext: "Database queries or connection limits blocking incoming writes",
+          plainLabel: "Main database is jammed",
+          plainSubtext: "Requests are stuck waiting for locked writes or full connections in the database",
           curveEffect: "steady",
         },
       ];
@@ -570,6 +625,7 @@ export function getPredictionChoices(
 
   return {
     prompt: "What will this probe reveal?",
+    plainPrompt: "What do you expect this check to show?",
     mode: "diagnostic",
     choices: deterministicShuffle(
       diagChoices,
@@ -851,6 +907,7 @@ export function evaluateAction(
   let needsStabilization = state.needsStabilization;
   const injectedLogs: LogEntry[] = [];
   let summary = "";
+  let plainSummary = "";
   let terminalFeedback = "";
 
   if (actionKind === "diagnostic" || actionKind === "neutral") {
@@ -863,6 +920,7 @@ export function evaluateAction(
     }
 
     summary = `Probe confirmed: ${expectedObj?.label ?? bottleneck.toUpperCase()} (p95 ${nextLatency}ms, err ${nextError}%).`;
+    plainSummary = `This check did not change live traffic (${nextError}% errors, ${nextLatency}ms wait), and showed: ${expectedObj?.plainLabel ?? `the ${bottleneck} layer is the bottleneck`}.`;
     terminalFeedback = `[DIAGNOSTIC] Evidence collected (${nextDiagCount}). Confirmed finding: ${expectedObj?.label ?? bottleneck.toUpperCase()}.`;
     injectedLogs.push({
       id: `pred-diag-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -870,7 +928,7 @@ export function evaluateAction(
       service: `telemetry-${bottleneck}`,
       level: "INFO",
       message: `diagnostic probe '${rawInput.slice(0, 48)}' snapshot on ${bottleneck} (p95=${nextLatency}ms, err=${nextError}%)`,
-      plain: `Probe captured live metrics on ${bottleneck}: ${expectedObj?.label ?? "bottleneck isolated"}.`,
+      plain: `Probe captured live metrics on ${bottleneck}: ${expectedObj?.plainLabel ?? "bottleneck isolated"}.`,
     });
   } else if (actionKind === "remediation") {
     nextError = clamp(Math.min(state.errorRate * 0.12, 1.2), 0.1, 100);
@@ -886,6 +944,7 @@ export function evaluateAction(
     };
 
     summary = `Telemetry reacted: ${expectedObj?.label ?? "latency dropped"} — error rate fell to ${nextError}% and p95 to ${nextLatency}ms.`;
+    plainSummary = `Your fix cleared the jam on ${bottleneck}: errors dropped to ${nextError}% and wait times fell to ${nextLatency}ms for users.`;
     terminalFeedback = `[STABILIZED] Error rate -> ${nextError}% | p95 Latency -> ${nextLatency}ms | All nodes healthy.`;
     injectedLogs.push({
       id: `pred-fix-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -910,6 +969,7 @@ export function evaluateAction(
     };
 
     summary = `Telemetry reacted: ${expectedObj?.label ?? "Brief spike"} — errors climbed to ${nextError}% and p95 to ${nextLatency}ms.`;
+    plainSummary = `That change added extra pressure before fixing the ${bottleneck} jam—errors jumped to ${nextError}% and wait times spiked to ${nextLatency}ms.`;
     terminalFeedback = `[ALERT] Telemetry spike! Error rate -> ${nextError}% | p95 -> ${nextLatency}ms. Stabilization required.`;
     injectedLogs.push({
       id: `pred-panic-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -924,6 +984,7 @@ export function evaluateAction(
 
   const actualOutcome = choiceSet.expectedChoiceId;
   const actualOutcomeLabel = expectedObj?.label ?? actualOutcome;
+  const actualOutcomePlainLabel = expectedObj?.plainLabel ?? actualOutcomeLabel;
   const predictionMatched = userPrediction === actualOutcome;
   const pointsAwarded = predictionMatched ? 15 : 0;
   const stepNum = state.telemetryHistory.length;
@@ -964,9 +1025,11 @@ export function evaluateAction(
     actionKind,
     actualOutcome,
     actualOutcomeLabel,
+    actualOutcomePlainLabel,
     predictionMatched,
     pointsAwarded,
     summary,
+    plainSummary,
     injectedLogs,
     terminalFeedback,
   };

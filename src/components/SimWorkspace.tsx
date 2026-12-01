@@ -144,6 +144,7 @@ export default function SimWorkspace() {
   const [selectedPrediction, setSelectedPrediction] =
     useState<PredictionChoice | null>(null);
   const [lastEvalSummary, setLastEvalSummary] = useState<string | null>(null);
+  const [lastEvalPlainSummary, setLastEvalPlainSummary] = useState<string | null>(null);
   const [explainAnswer, setExplainAnswer] = useState("");
   const [explainChecking, setExplainChecking] = useState(false);
   const [explainResult, setExplainResult] = useState<{
@@ -613,10 +614,13 @@ export default function SimWorkspace() {
 
     setPredState(evalResult.nextState);
     setLastEvalSummary(evalResult.summary);
+    setLastEvalPlainSummary(evalResult.plainSummary);
 
-    const chosenLabel =
-      activePredictionSet?.choices.find((c) => c.id === selectedPrediction)?.label ??
-      selectedPrediction;
+    const chosenChoiceObj = activePredictionSet?.choices.find(
+      (c) => c.id === selectedPrediction
+    );
+    const chosenLabel = chosenChoiceObj?.label ?? selectedPrediction;
+    const chosenPlainLabel = chosenChoiceObj?.plainLabel ?? chosenLabel;
 
     // Record real mistake telemetry (wrong predictions & destructive/wrong-target actions)
     if (!evalResult.predictionMatched) {
@@ -647,6 +651,9 @@ export default function SimWorkspace() {
     const calibrationTag = evalResult.predictionMatched
       ? `[CALIBRATION +15 pts] Hypothesis matched: "${chosenLabel}".`
       : `[CALIBRATION] Hypothesized "${chosenLabel}" — actual: "${evalResult.actualOutcomeLabel}".`;
+    const plainCalibrationTag = evalResult.predictionMatched
+      ? `[CALIBRATION +15 pts] Spot on: "${chosenPlainLabel}". ${evalResult.plainSummary}`
+      : `[CALIBRATION] You guessed "${chosenPlainLabel}", but actually: "${evalResult.actualOutcomePlainLabel}". ${evalResult.plainSummary}`;
 
     const ts = new Date().toTimeString().slice(0, 8);
 
@@ -688,6 +695,7 @@ export default function SimWorkspace() {
               id: `pred-p-${Date.now()}`,
               type: "error",
               text: `${evalResult.terminalFeedback}\n${calibrationTag}`,
+              plainText: plainCalibrationTag,
               timestamp: ts,
             },
           ],
@@ -788,6 +796,7 @@ export default function SimWorkspace() {
               id: `pred-c-${Date.now()}`,
               type: evalResult.predictionMatched ? "success" : "system",
               text: `${evalResult.terminalFeedback}\n${calibrationTag}${subStepNote}`,
+              plainText: `${plainCalibrationTag}${subStepNote}`,
               timestamp: ts,
             },
           ],
@@ -811,6 +820,7 @@ export default function SimWorkspace() {
               id: `pred-patch-ok-${Date.now()}`,
               type: "success",
               text: `[PATCH APPLIED: ${pendingAction.submission.filename}] ${evalResult.terminalFeedback}\n${calibrationTag}`,
+              plainText: `[PATCH APPLIED: ${pendingAction.submission.filename}] ${plainCalibrationTag}`,
               timestamp: ts,
             },
           ],
@@ -837,6 +847,7 @@ export default function SimWorkspace() {
               id: `pred-patch-bad-${Date.now()}`,
               type: "error",
               text: `[PATCH FAILED: ${pendingAction.submission.filename}] ${pendingAction.submission.summary}\n${evalResult.terminalFeedback}\n${calibrationTag}`,
+              plainText: `[PATCH FAILED: ${pendingAction.submission.filename}] ${pendingAction.submission.summary}\n${plainCalibrationTag}`,
               timestamp: ts,
             },
           ],
@@ -855,6 +866,7 @@ export default function SimWorkspace() {
             id: `pred-ch-${Date.now()}`,
             type: evalResult.predictionMatched ? "success" : "system",
             text: `${evalResult.terminalFeedback}\n${calibrationTag}`,
+            plainText: plainCalibrationTag,
             timestamp: ts,
           },
         ],
@@ -928,6 +940,7 @@ export default function SimWorkspace() {
     setPendingAction(null);
     setSelectedPrediction(null);
     setLastEvalSummary(null);
+    setLastEvalPlainSummary(null);
     setExplainAnswer("");
     setExplainResult(null);
     setPredState(
@@ -1317,6 +1330,8 @@ export default function SimWorkspace() {
           <TelemetryCurve
             state={predState}
             lastSummary={lastEvalSummary}
+            lastPlainSummary={lastEvalPlainSummary}
+            plainEnglish={plainOn}
             className="flex-[45] min-h-[220px] lg:min-h-0"
           />
         </div>
@@ -1381,7 +1396,7 @@ export default function SimWorkspace() {
                     : "text-zinc-400"
                 }`}
               >
-                {line.text}
+                {plainOn && line.plainText ? line.plainText : line.text}
               </pre>
             ))}
             <div ref={terminalEndRef} />
@@ -1392,7 +1407,7 @@ export default function SimWorkspace() {
             <div className="shrink-0 border-t border-amber-400/30 bg-[#22222A] px-4 py-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
-                  {activePredictionSet.prompt}
+                  {plainOn ? activePredictionSet.plainPrompt : activePredictionSet.prompt}
                 </span>
                 <button
                   type="button"
@@ -1429,13 +1444,13 @@ export default function SimWorkspace() {
                       }`}
                     >
                       <span className="flex items-start justify-between gap-1.5 text-[11px] font-bold leading-4">
-                        <span>{opt.label}</span>
+                        <span>{plainOn ? opt.plainLabel : opt.label}</span>
                         <kbd className="shrink-0 rounded bg-black/40 border border-white/15 px-1 font-mono text-[10px] text-zinc-300">
                           {idx + 1}
                         </kbd>
                       </span>
                       <span className="block text-[10px] leading-3.5 text-zinc-400 mt-1">
-                        {opt.subtext}
+                        {plainOn ? opt.plainSubtext : opt.subtext}
                       </span>
                     </button>
                   );
