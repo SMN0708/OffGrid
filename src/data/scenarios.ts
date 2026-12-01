@@ -102,6 +102,7 @@ export interface ScenarioNode {
   timeBudgetSec: number;
   briefing: Record<LanguageCode, string>;
   guidedHint: string;
+  runbookSuggestions?: string[];
   concepts?: ConceptItem[];
   sandboxType?: SandboxType;
   configPatch?: ConfigPatchDef;
@@ -164,6 +165,8 @@ export interface SimulationSession {
   commandsRun: string[];
   cluesDiscovered: { id: string; label: string; detail: string }[];
   decisions: DecisionRecord[];
+  usedMcqAssist: boolean;
+  mcqStepsCount: number;
   scoreAccumulator: {
     diagnostics: number;
     mitigation: number;
@@ -242,6 +245,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-1-triage": {
         id: "stage-1-triage",
         stageIndex: 1,
+        runbookSuggestions: ["Verify pod health and restart counts before assuming a service crash.","Check primary database query latency and lock counts to rule out Postgres.","Target the saturated layer without causing a cold-start connection storm."],
         sandboxType: "pool",
         title: "Triage & Blast Radius",
         subtitle:
@@ -429,6 +433,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-2-redis-pool": {
         id: "stage-2-redis-pool",
         stageIndex: 2,
+        runbookSuggestions: ["Verify active client counts, blocked waiters, and slowlog metrics before mutating state.","Identify whether single-threaded cache saturation comes from traffic volume or an O(N) command.","Avoid disabling financial idempotency guards under active retry load."],
         sandboxType: "pool",
         title: "Cache Pool Bottleneck",
         subtitle:
@@ -563,6 +568,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-2-thundering-herd": {
         id: "stage-2-thundering-herd",
         stageIndex: 2,
+        runbookSuggestions: ["Stop cycling pods so fresh instances do not multiply reconnect pressure.","Inspect cache slowlogs and recent deployment changes to find the root regression.","Preserve live idempotency keys rather than clearing cache memory."],
         title: "Recovering from Restart Stampede",
         subtitle:
           "9:15 PM · Restarting pods made saturation worse. Error rate climbed to 52.9%.",
@@ -672,6 +678,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-3-code-diff": {
         id: "stage-3-code-diff",
         stageIndex: 3,
+        runbookSuggestions: ["Inspect the latest release diff to pinpoint what changed in the idempotency lookup path.","Confirm whether both lookup complexity and retry backoff behavior regressed.","Verify a clean previous revision exists before initiating mitigation."],
         sandboxType: "idempotency",
         title: "Code Regression Diff",
         subtitle:
@@ -782,6 +789,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-3-duplicate-debits": {
         id: "stage-3-duplicate-debits",
         stageIndex: 3,
+        runbookSuggestions: ["Confirm the exact deployment commit responsible for the Redis regression.","Restore duplicate-payment protection and start ledger reconciliation immediately.","Prepare to roll back the checkout deployment once idempotency is back on."],
         title: "Containing Duplicate Charges",
         subtitle:
           "9:16 PM · Turning off idempotency caused 184 double UPI charges in 40 seconds.",
@@ -884,6 +892,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-4-mitigation": {
         id: "stage-4-mitigation",
         stageIndex: 4,
+        runbookSuggestions: ["Eliminate the O(N) cache scan while keeping payment idempotency enabled.","Restore retry jitter so queued clients drain smoothly instead of slamming Redis.","Validate your patched configuration under simulated load before deploying."],
         sandboxType: "idempotency",
         explainBack: {
           question: "In 1 sentence, why did v2.18.4 make all 500 Redis pool lanes time out?",
@@ -1021,6 +1030,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "stage-5-verify": {
         id: "stage-5-verify",
         stageIndex: 5,
+        runbookSuggestions: ["Probe the live checkout health endpoint to verify pool utilization and latency.","Lock down dangerous O(N) cache commands via ACL guardrails before closing.","Record a concise post-mortem summary once end-to-end health is confirmed."],
         title: "Verification & Guardrail",
         subtitle:
           "9:19 PM · Rollback finished! Error rate is down to 0.4% and latency is 220ms.",
@@ -1295,6 +1305,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-1": {
         id: "auth-stage-1",
         stageIndex: 1,
+        runbookSuggestions: ["Inspect raw HTTP response headers from the Mumbai edge gateway to isolate the 401 reason.","Check which signing key ID (kid) is being rejected before mutating Vault keys.","Avoid extra key rotations until edge verification state is understood."],
         title: "Triage Edge Errors",
         subtitle:
           "2:02 PM · A scheduled security key update finished 3 minutes ago. 41% of Mumbai users are suddenly logged out.",
@@ -1411,6 +1422,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-2": {
         id: "auth-stage-2",
         stageIndex: 2,
+        runbookSuggestions: ["Compare active signing keys in Vault against the public key list served to gateways.","Determine whether the origin auth service is missing the new key or an intermediary is hiding it.","Avoid restarting origin servers if they already publish both key versions."],
         sandboxType: "jwks-ttl",
         title: "Compare Signing Key vs. Public List",
         subtitle:
@@ -1538,6 +1550,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-3": {
         id: "auth-stage-3",
         stageIndex: 3,
+        runbookSuggestions: ["Inspect edge HTTP caching headers (hit status, age, and cache duration) on the key list endpoint.","Check whether the configured cache lifetime outlasts the key rotation window.","Verify global POP consistency before applying an edge cache policy change."],
         sandboxType: "jwks-ttl",
         title: "Inspect Cache Headers",
         subtitle:
@@ -1652,6 +1665,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-4": {
         id: "auth-stage-4",
         stageIndex: 4,
+        runbookSuggestions: ["Invalidate the stale public key list across edge POPs without rotating keys again.","Lower the edge cache lifetime so future rotations propagate within a minute.","Confirm active sessions remain valid with zero forced logouts."],
         sandboxType: "jwks-ttl",
         explainBack: {
           question: "In 1 sentence, why did valid v2 login passes fail with 401 at the Mumbai gateway?",
@@ -1784,6 +1798,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "auth-stage-5": {
         id: "auth-stage-5",
         stageIndex: 5,
+        runbookSuggestions: ["Re-fetch the public key list to confirm both old and new keys are live across edge POPs.","Enforce two-phase key rotation (publish public key before signing) as a permanent guardrail.","Submit the incident RCA once 401 error rates return to baseline."],
         title: "Verify Edge Sync & RCA",
         subtitle:
           "2:06 PM · 401 errors collapsed to 0.0%! Confirm both keys are live and lock in a permanent guardrail.",
@@ -2013,6 +2028,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-1": {
         id: "db-stage-1",
         stageIndex: 1,
+        runbookSuggestions: ["Inspect active database queries and durations before touching database instances.","Separate long-running read queries from blocked checkout write transactions.","Correlate the CPU spike timing with recently enabled feature flags."],
         sandboxType: "pool",
         title: "Triage DB CPU & Active Queries",
         subtitle:
@@ -2149,6 +2165,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-2": {
         id: "db-stage-2",
         stageIndex: 2,
+        runbookSuggestions: ["Inspect the query planner execution plan to see how Postgres scans the orders table.","Compare rows returned against rows scanned to identify missing index coverage.","Avoid table-locking maintenance operations during live peak checkout traffic."],
         title: "Inspect Slow Query Execution Plan",
         subtitle:
           "6:42 PM · Why is a simple `SELECT` on `orders` taking 14.8 seconds?",
@@ -2263,6 +2280,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-3": {
         id: "db-stage-3",
         stageIndex: 3,
+        runbookSuggestions: ["Verify the rollout state of the recently enabled filter feature flag.","Stop new unindexed queries and terminate stuck read backends to free DB CPU.","Avoid scaling API pods while the database remains the primary bottleneck."],
         title: "Terminate Blocking Query & Roll Back Flag",
         subtitle:
           "6:44 PM · Stop the active 14-second queries and turn off the `order_history_filter` feature flag so checkouts work again.",
@@ -2380,6 +2398,7 @@ export const SCENARIOS: Record<string, ScenarioDefinition> = {
       "db-stage-4": {
         id: "db-stage-4",
         stageIndex: 4,
+        runbookSuggestions: ["Inspect existing indexes on the orders table before authoring the migration.","Cover the filter columns with a composite index built without acquiring a write lock.","Validate lock duration and query plan improvement before applying."],
         sandboxType: "pool",
         explainBack: {
           question: "In 1 sentence, why must we use CONCURRENTLY when adding an index to the live orders table?",
@@ -2517,6 +2536,7 @@ ON orders (customer_id);`,
       "db-stage-5": {
         id: "db-stage-5",
         stageIndex: 5,
+        runbookSuggestions: ["Probe the cart checkout health endpoint to verify latency and DB CPU recovery.","Re-enable the feature safely and add automated SQL plan checks to CI.","Close the incident with a clear post-mortem summary."],
         title: "Verify Checkout Latency & Submit RCA",
         subtitle:
           "6:49 PM · Composite index is live! Confirm checkout latency is healthy and lock in a migration guardrail.",
@@ -2785,6 +2805,7 @@ ON orders (customer_id);`,
       "k8s-stage-1": {
         id: "k8s-stage-1",
         stageIndex: 1,
+        runbookSuggestions: ["Inspect pod statuses and restart counts to isolate which deployment is failing.","Avoid scaling crash-looping replicas before identifying why containers exit.","Confirm neighboring services are unaffected to bound the blast radius."],
         title: "Inspect Pod Restarts",
         subtitle:
           "8:10 PM · Festival photo uploads spiked and users see 503 errors whenever they try to change their profile picture.",
@@ -2910,6 +2931,7 @@ ON orders (customer_id);`,
       "k8s-stage-2": {
         id: "k8s-stage-2",
         stageIndex: 2,
+        runbookSuggestions: ["Inspect container termination state, exit code, and configured memory limits.","Distinguish an application exception from an out-of-memory kill by the kernel.","Investigate the underlying allocation spike rather than masking it with larger limits."],
         sandboxType: "oom-buffer",
         title: "Check Container Exit Reason",
         subtitle:
@@ -3026,6 +3048,7 @@ ON orders (customer_id);`,
       "k8s-stage-3": {
         id: "k8s-stage-3",
         stageIndex: 3,
+        runbookSuggestions: ["Inspect the latest deployment diff to see how incoming upload payloads are handled in RAM.","Compare full-buffer loading against chunked streaming under concurrent uploads.","Preserve container memory limits so one service cannot starve the host node."],
         sandboxType: "oom-buffer",
         title: "Inspect Commit Loading Full File Buffers",
         subtitle:
@@ -3141,6 +3164,7 @@ ON orders (customer_id);`,
       "k8s-stage-4": {
         id: "k8s-stage-4",
         stageIndex: 4,
+        runbookSuggestions: ["Revert the uploader manifest to the streaming release while preserving safe RAM limits.","Confirm concurrent large uploads keep container memory well below 512Mi.","Validate the manifest before applying the rollout."],
         sandboxType: "oom-buffer",
         explainBack: {
           question: "In 1 sentence, why did v1.9.3 trigger OOMKilled (Exit Code 137) during festival photo uploads?",
@@ -3277,6 +3301,7 @@ memory_limit: 512Mi`,
       "k8s-stage-5": {
         id: "k8s-stage-5",
         stageIndex: 5,
+        runbookSuggestions: ["Re-check pod readiness, restart counts, and live RAM utilization under upload traffic.","Enforce an upload payload size guardrail at the ingress layer.","Publish the incident RCA once all replicas remain stable."],
         title: "Verify Pod Stability & Submit RCA",
         subtitle:
           "8:18 PM · Pods rolled back to v1.9.2. Confirm all pods stay `Running` with 0 restarts and add an upload guardrail.",
@@ -3504,6 +3529,7 @@ memory_limit: 512Mi`,
       "dns-stage-1": {
         id: "dns-stage-1",
         stageIndex: 1,
+        runbookSuggestions: ["Measure queue depth, outbound retry ratio, and worker CPU utilization first.","Check whether downstream partner throttling (429) is amplified by our own workers.","Avoid scaling workers while retries are already saturating the partner gateway."],
         sandboxType: "backoff-jitter",
         title: "Triage Queue Depth & Worker CPU",
         subtitle:
@@ -3640,6 +3666,7 @@ memory_limit: 512Mi`,
       "dns-stage-2": {
         id: "dns-stage-2",
         stageIndex: 2,
+        runbookSuggestions: ["Inspect the worker queue configuration for retry delay, backoff, and dead-letter settings.","Identify why failed deliveries are immediately re-entering the outbound loop.","Preserve queued customer OTPs rather than purging live queue data."],
         sandboxType: "backoff-jitter",
         title: "Inspect Retry Worker Config",
         subtitle:
@@ -3756,6 +3783,7 @@ memory_limit: 512Mi`,
       "dns-stage-3": {
         id: "dns-stage-3",
         stageIndex: 3,
+        runbookSuggestions: ["Confirm downstream gateway rate-limit headers before adjusting consumer groups.","Pause aggressive retry consumption so fresh OTP traffic can recover immediately.","Keep failed backlog messages parked safely until backoff settings are fixed."],
         title: "Pause Aggressive Retry Consumer",
         subtitle:
           "11:09 AM · Before fixing the backoff config, stop the 18,400 req/sec storm hitting the SMS partner.",
@@ -3873,6 +3901,7 @@ memory_limit: 512Mi`,
       "dns-stage-4": {
         id: "dns-stage-4",
         stageIndex: 4,
+        runbookSuggestions: ["Configure exponential retry backoff with random jitter and cap maximum retry attempts.","Enable dead-letter queue isolation so permanently failing jobs cannot block fresh alerts.","Dry-run the updated queue config to verify 0% partner 429s before applying."],
         sandboxType: "backoff-jitter",
         explainBack: {
           question: "In 1 sentence, why did our workers trigger HTTP 429 rate-limit blocks from the SMS partner?",
@@ -4013,6 +4042,7 @@ dlq_enabled: false`,
       "dns-stage-5": {
         id: "dns-stage-5",
         stageIndex: 5,
+        runbookSuggestions: ["Verify queue depth is draining cleanly and delivery success rate exceeds 99%.","Enable automated partner circuit breaking so zero-delay retry storms cannot recur.","Submit the post-mortem RCA once partner latency returns to normal."],
         title: "Verify Delivery Rate & Submit RCA",
         subtitle:
           "11:14 AM · Backlog drained cleanly and delivery rate is 99.4%. Verify metrics and add a circuit-breaker guardrail.",
@@ -4259,6 +4289,8 @@ export function createInitialSession(
     commandsRun: [],
     cluesDiscovered: [],
     decisions: [],
+    usedMcqAssist: false,
+    mcqStepsCount: 0,
     scoreAccumulator: {
       diagnostics: 0,
       mitigation: 0,
@@ -4449,7 +4481,8 @@ export function executeTerminalCommand(
 
 export function applyDecision(
   session: SimulationSession,
-  choiceId: string
+  choiceId: string,
+  options?: { usedMcq?: boolean }
 ): SimulationSession {
   const scenario = SCENARIOS[session.scenarioId];
   const node = scenario.nodes[session.currentNodeId];
@@ -4558,6 +4591,8 @@ export function applyDecision(
     logs: nextLogs,
     terminalLines: nextTerminalLines,
     decisions: [...session.decisions, decisionRecord],
+    usedMcqAssist: session.usedMcqAssist || Boolean(options?.usedMcq),
+    mcqStepsCount: session.mcqStepsCount + (options?.usedMcq ? 1 : 0),
     scoreAccumulator: {
       diagnostics:
         session.scoreAccumulator.diagnostics +
@@ -4580,13 +4615,21 @@ export function computeDeterministicScores(
 ): DeterministicScoreSummary {
   const modeMultiplier = session.mode === "crisis" ? 1.08 : 1.0;
   const clueBonus = Math.min(12, session.cluesDiscovered.length * 2.5);
+  // Independence reward for solving steps in Engineer Mode without MCQ assist
+  const independenceDelta = !session.usedMcqAssist
+    ? 6
+    : -Math.min(10, session.mcqStepsCount * 2);
 
   const normalize = (raw: number) =>
     Math.min(100, Math.max(18, Math.round((raw + clueBonus * 0.5) * modeMultiplier)));
 
-  const diagnostics = normalize(session.scoreAccumulator.diagnostics);
+  const diagnostics = normalize(
+    session.scoreAccumulator.diagnostics + Math.max(0, independenceDelta)
+  );
   const mitigation = normalize(session.scoreAccumulator.mitigation);
-  const composure = normalize(session.scoreAccumulator.composure);
+  const composure = normalize(
+    session.scoreAccumulator.composure + independenceDelta
+  );
   const communication = normalize(session.scoreAccumulator.communication);
 
   let overall = Math.round(
@@ -4612,7 +4655,12 @@ export function computeDeterministicScores(
       ? "B"
       : "C";
 
-  const tags = Array.from(new Set(session.decisions.flatMap((d) => d.tags)));
+  const tags = Array.from(
+    new Set([
+      ...session.decisions.flatMap((d) => d.tags),
+      session.usedMcqAssist ? "mcq-assisted" : "engineer-independent",
+    ])
+  );
 
   let archetype = "Steady On-Call Responder";
   if (overall >= 90 && session.cluesDiscovered.length >= 3) {

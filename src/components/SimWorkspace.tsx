@@ -49,7 +49,7 @@ import TelemetryCurve from "@/components/TelemetryCurve";
 type PendingAction =
   | { kind: "command"; rawInput: string; label: string }
   | { kind: "patch"; submission: PatchSubmission }
-  | { kind: "choice"; choiceId: string; rawInput: string; label: string };
+  | { kind: "choice"; choiceId: string; rawInput: string; label: string; usedMcq: boolean };
 
 const PREDICTION_OPTIONS: {
   id: PredictionChoice;
@@ -126,6 +126,7 @@ export default function SimWorkspace() {
   const [labStarted, setLabStarted] = useState(initialMode !== "guided");
   const [showCommandHints, setShowCommandHints] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [resolutionMode, setResolutionMode] = useState<"engineer" | "mcq">("engineer");
   const [predState, setPredState] = useState<PredictionEngineState>(() => {
     const sc = SCENARIOS[scenarioId] ?? SCENARIOS["pay-409"];
     return createInitialPredictionState(sc, sc.nodes[sc.startNodeId]);
@@ -294,14 +295,27 @@ export default function SimWorkspace() {
         return;
       }
 
-      // Alt+1 through Alt+4 selects mitigation option 1–4 and opens Prediction Gate
+      // 'm' toggles Engineer vs Beginner MCQ resolution panel mode
+      if (
+        (e.key === "m" || e.key === "M") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isTerminal
+      ) {
+        e.preventDefault();
+        setResolutionMode((mode) => (mode === "engineer" ? "mcq" : "engineer"));
+        return;
+      }
+
+      // Alt+1 through Alt+4 selects mitigation option 1–4 when Beginner MCQ mode is active
       if (
         e.altKey &&
         !e.ctrlKey &&
         !e.metaKey &&
         !isTerminal &&
         !needsExplainBack &&
-        !currentNode.configPatch
+        resolutionMode === "mcq"
       ) {
         const digitMatch = e.code.match(/^Digit([1-4])$/);
         const rawDigit = digitMatch ? digitMatch[1] : e.key;
@@ -317,6 +331,7 @@ export default function SimWorkspace() {
               choiceId: choice.id,
               rawInput: choice.commandEquivalent,
               label: choice.label,
+              usedMcq: true,
             });
           }
         }
@@ -328,7 +343,7 @@ export default function SimWorkspace() {
   }, [
     isTerminal,
     needsExplainBack,
-    currentNode.configPatch,
+    resolutionMode,
     pendingAction,
     selectedPrediction,
     showShortcutsModal,
@@ -452,7 +467,7 @@ export default function SimWorkspace() {
     inputRef.current?.blur();
   };
 
-  const handleRequestChoice = (choice: BranchChoice) => {
+  const handleRequestChoice = (choice: BranchChoice, usedMcq = true) => {
     if (isTerminal) return;
     setLabStarted(true);
     setSelectedPrediction(null);
@@ -461,6 +476,7 @@ export default function SimWorkspace() {
       choiceId: choice.id,
       rawInput: choice.commandEquivalent,
       label: choice.label,
+      usedMcq,
     });
   };
 
@@ -653,7 +669,9 @@ export default function SimWorkspace() {
         });
       }
     } else {
-      const next = applyDecision(session, pendingAction.choiceId);
+      const next = applyDecision(session, pendingAction.choiceId, {
+        usedMcq: pendingAction.usedMcq,
+      });
       setSession({
         ...next,
         logs: [...evalResult.injectedLogs, ...next.logs],
@@ -721,6 +739,7 @@ export default function SimWorkspace() {
     setEvalError(null);
     setShowHint(false);
     setShowCommandHints(false);
+    setResolutionMode("engineer");
     setPendingAction(null);
     setSelectedPrediction(null);
     setLastEvalSummary(null);
@@ -1467,31 +1486,142 @@ export default function SimWorkspace() {
 
           {!isTerminal ? (
             <div
-              className={`${card} p-5 space-y-2 transition ${
+              className={`${card} p-5 space-y-3 transition ${
                 needsExplainBack ? "opacity-60" : ""
               }`}
             >
+              {/* Dual-Mode Resolution Panel Header */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-extrabold">
+                    {resolutionMode === "engineer" ? "Engineer Runbook" : "Pick a fix"}
+                  </h3>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      session.usedMcqAssist
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-[#1F6E58]/12 text-[#1F6E58]"
+                    }`}
+                  >
+                    {session.usedMcqAssist ? "MCQ Assist" : "Independent"}
+                  </span>
+                </div>
+
+                <div className="inline-flex items-center rounded-full bg-[#F3EEFF] p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setResolutionMode("engineer")}
+                    className={`rounded-full px-2.5 py-1 transition ${
+                      resolutionMode === "engineer"
+                        ? "bg-[#24112B] text-white"
+                        : "text-[#24112B]/65 hover:text-[#24112B]"
+                    }`}
+                  >
+                    Engineer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResolutionMode("mcq")}
+                    className={`rounded-full px-2.5 py-1 transition ${
+                      resolutionMode === "mcq"
+                        ? "bg-[#24112B] text-white"
+                        : "text-[#24112B]/65 hover:text-[#24112B]"
+                    }`}
+                  >
+                    Beginner MCQ
+                  </button>
+                  <kbd className="mx-1.5 rounded bg-white/80 px-1 py-0.5 font-mono text-[10px] text-[#24112B]/60">
+                    m
+                  </kbd>
+                </div>
+              </div>
+
               {needsExplainBack && (
                 <p className="rounded-xl bg-[#F3EEFF] px-3 py-1.5 text-[11px] font-semibold text-[#24112B]/75">
                   Complete the 1-sentence check above to unlock this fix.
                 </p>
               )}
-              {currentNode.configPatch ? (
-                <ConfigPatchEditor
-                  key={currentNode.id}
-                  patch={currentNode.configPatch}
-                  disabled={needsExplainBack || Boolean(pendingAction)}
-                  onRequestApply={handleRequestPatch}
-                />
+
+              {resolutionMode === "engineer" ? (
+                <div className="space-y-3">
+                  {/* Tactical Runbook Suggestions (no copy-paste CLI commands) */}
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] font-bold uppercase tracking-wide text-[#24112B]/50">
+                      Runbook Objectives
+                    </span>
+                    <ul className="space-y-1.5">
+                      {(
+                        currentNode.runbookSuggestions ?? [
+                          "Inspect live cluster telemetry in the terminal before mutating state.",
+                          "Target the saturated layer without triggering a cold-start spike.",
+                        ]
+                      ).map((tip) => (
+                        <li
+                          key={tip}
+                          className="rounded-2xl bg-[#F6F5F9] px-3 py-2 text-xs leading-5 text-[#24112B]/85 flex items-start gap-2"
+                        >
+                          <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#24112B]/40 shrink-0" />
+                          <span>{tip}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  {currentNode.configPatch ? (
+                    <ConfigPatchEditor
+                      key={currentNode.id}
+                      patch={currentNode.configPatch}
+                      disabled={needsExplainBack || Boolean(pendingAction)}
+                      onRequestApply={handleRequestPatch}
+                    />
+                  ) : (
+                    (() => {
+                      const stepClueCaptured =
+                        currentNode.availableCommands.some(
+                          (c) =>
+                            c.unlocksClue &&
+                            session.cluesDiscovered.some(
+                              (cl) => cl.id === c.unlocksClue!.id
+                            )
+                        ) || session.cluesDiscovered.length > session.decisions.length;
+                      const optimalChoice =
+                        currentNode.choices.find((c) => c.isOptimal) ??
+                        currentNode.choices[0];
+
+                      return (
+                        <div className="rounded-2xl border border-[#24112B]/10 bg-[#F3EEFF]/50 px-3.5 py-3 space-y-2">
+                          <p className="text-[11px] leading-4 text-[#24112B]/70">
+                            {stepClueCaptured
+                              ? "Evidence captured in terminal. Execute your remediation command in the CLI or commit your stage transition below."
+                              : "Use the CLI terminal to investigate and verify the bottleneck, or toggle Beginner MCQ (m) for guided options."}
+                          </p>
+                          {stepClueCaptured && optimalChoice && (
+                            <button
+                              type="button"
+                              disabled={needsExplainBack || Boolean(pendingAction)}
+                              onClick={() => handleRequestChoice(optimalChoice, false)}
+                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-full bg-[#24112B] px-4 py-2 text-xs font-bold text-white hover:bg-[#3a1c45] disabled:opacity-40 transition"
+                            >
+                              <span>Commit Findings &amp; Proceed</span>
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()
+                  )}
+                </div>
               ) : (
-                <>
-                  <h3 className="text-sm font-extrabold">Pick a fix</h3>
+                <div className="space-y-2">
+                  <p className="text-[11px] text-[#24112B]/55">
+                    Select an action to queue into the Prediction Gate. Using MCQ assist reduces your Independence bonus.
+                  </p>
                   {shuffledChoices.map((choice, i) => (
                     <button
                       key={choice.id}
                       type="button"
                       disabled={needsExplainBack || Boolean(pendingAction)}
-                      onClick={() => handleRequestChoice(choice)}
+                      onClick={() => handleRequestChoice(choice, true)}
                       className="w-full text-left rounded-2xl bg-[#F6F5F9] px-4 py-3 hover:bg-[#F3EEFF] disabled:cursor-not-allowed transition flex items-start gap-3"
                     >
                       <kbd className="mt-0.5 shrink-0 rounded-lg border border-[#24112B]/15 bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#24112B] shadow-sm">
@@ -1504,13 +1634,10 @@ export default function SimWorkspace() {
                         <span className="block text-xs leading-5 text-[#24112B]/65 mt-0.5">
                           {choice.impactSummary}
                         </span>
-                        <span className="block font-mono text-[11px] text-[#24112B]/40 truncate mt-1">
-                          $ {choice.commandEquivalent}
-                        </span>
                       </span>
                     </button>
                   ))}
-                </>
+                </div>
               )}
             </div>
           ) : (
@@ -1595,7 +1722,8 @@ export default function SimWorkspace() {
                   ["1 / 2 / 3", "Select prediction when Prediction Gate is open"],
                   ["Enter", "Lock Prediction & Execute"],
                   ["Esc", "Cancel Prediction Gate & return to terminal"],
-                  ["Alt+1 .. Alt+4", "Select mitigation option 1–4"],
+                  ["Alt+1 .. Alt+4", "Select mitigation option 1–4 (Beginner MCQ mode)"],
+                  ["m", "Toggle Engineer / Beginner MCQ mode"],
                   ["h", "Toggle terminal Command Hints bar"],
                   ["?", "Toggle this shortcuts cheat-sheet"],
                 ] as const
